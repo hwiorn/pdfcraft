@@ -2360,3 +2360,109 @@ fn widths_the_font_declares_are_told_from_fallbacks() {
     assert!(!implied.width_declared(2), "a CID /W leaves out, with no /DW, takes the implied 1000");
     assert!(cid(&mut doc, Some(500)).width_declared(2));
 }
+
+/// An Identity-H font of an Adobe character collection without `/ToUnicode` (macOS Quartz and
+/// xdvipdfmx write Korean so) reads its text through the collection's UCS2 CMap by CID, as the
+/// renderer's text layer does (vendored hayro-interpret patch (84)). The CIDs are cupsfilter's.
+#[test]
+fn an_adobe_collection_font_without_to_unicode_reads_by_cid() {
+    let doc = Document::new_empty();
+    let korea1 = |ordering: &str| {
+        let mut info = Dict::new();
+        info.set(b"Registry".to_vec(), Object::String(pdfcraft_cos::PdfString::literal(b"Adobe".to_vec())));
+        info.set(b"Ordering".to_vec(), Object::String(pdfcraft_cos::PdfString::literal(ordering.as_bytes().to_vec())));
+        info.set(b"Supplement".to_vec(), Object::Int(0));
+        let mut desc = Dict::new();
+        desc.set(b"Subtype".to_vec(), Object::name("CIDFontType0"));
+        desc.set(b"CIDSystemInfo".to_vec(), Object::Dict(info));
+        Metrics::from_dict(
+            &doc,
+            &font(
+                &mut Document::new_empty(),
+                vec![
+                    ("Subtype", Object::name("Type0")),
+                    ("BaseFont", Object::name("AAAAAB+AppleSDGothicNeo-Regular")),
+                    ("Encoding", Object::name("Identity-H")),
+                    ("DescendantFonts", Object::Array(vec![Object::Dict(desc)])),
+                ],
+            ),
+        )
+    };
+    assert_eq!(korea1("Korea1").decode(b"\x0c\xe0\x04\xb4\x09\xaf"), "한국어");
+    // Identity CIDs have no collection meaning: they stay unread.
+    assert_eq!(korea1("Identity").decode(b"\x0c\xe0\x04\xb4\x09\xaf"), "");
+}
+
+/// A CID-keyed CFF program (a bare `FontFile3`, `/Subtype /CIDFontType0C`) holding `.notdef`
+/// and one empty glyph for each of `cids`.
+fn cid_keyed_cff(cids: &[u16]) -> Vec<u8> {
+    let int = |v: u32| [29, (v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8];
+    let index = |items: &[&[u8]]| {
+        let mut out = (items.len() as u16).to_be_bytes().to_vec();
+        out.push(1);
+        let mut at = 1u8;
+        out.push(at);
+        for item in items {
+            at += item.len() as u8;
+            out.push(at);
+        }
+        items.iter().for_each(|i| out.extend_from_slice(i));
+        out
+    };
+    // Header, Name INDEX, Top DICT INDEX (32-byte dict), String and Global Subr INDEXes.
+    let charset = 4 + 6 + 37 + 2 + 2;
+    let charset_bytes: Vec<u8> = std::iter::once(0u8).chain(cids.iter().flat_map(|c| c.to_be_bytes())).collect();
+    let charstrings = charset + charset_bytes.len();
+    let glyphs: Vec<&[u8]> = std::iter::repeat_n(&[14u8][..], cids.len() + 1).collect();
+    let charstrings_bytes = index(&glyphs);
+    let fd_array = charstrings + charstrings_bytes.len();
+    let mut top = Vec::new();
+    top.extend(int(391).into_iter().chain(int(392)).chain([139, 12, 30]));
+    top.extend(int(charset as u32).into_iter().chain([15]));
+    top.extend(int(charstrings as u32).into_iter().chain([17]));
+    top.extend(int(fd_array as u32).into_iter().chain([12, 36]));
+    let private = fd_array + 2 + 1 + 2 + 7;
+    let font_dict: Vec<u8> = [139].into_iter().chain(int(private as u32)).chain([18]).collect();
+    let mut out = vec![1, 0, 4, 1];
+    out.extend(index(&[b"A"]));
+    out.extend(index(&[&top]));
+    out.extend([0, 0, 0, 0]);
+    out.extend(charset_bytes);
+    out.extend(charstrings_bytes);
+    out.extend(index(&[&font_dict]));
+    out
+}
+
+/// A CID-keyed CFF subset (macOS Quartz writes Korean so, with an explicit `/DW`) has only the
+/// glyphs its charset lists: a character of another CID must not encode, or it draws `.notdef`.
+#[test]
+fn a_cff_cid_subset_has_only_the_glyphs_of_its_charset() {
+    let mut doc = Document::new_empty();
+    let program = cid_keyed_cff(&[0x0ce0, 0x04b4, 0x09af]);
+    let mut file = Dict::new();
+    file.set(b"Subtype".to_vec(), Object::name("CIDFontType0C"));
+    let file = Object::Ref(doc.add(Object::Stream(Stream::flate(file, &program))));
+    let mut descriptor = Dict::new();
+    descriptor.set(b"FontFile3".to_vec(), file);
+    let mut info = Dict::new();
+    info.set(b"Registry".to_vec(), Object::String(pdfcraft_cos::PdfString::literal(b"Adobe".to_vec())));
+    info.set(b"Ordering".to_vec(), Object::String(pdfcraft_cos::PdfString::literal(b"Korea1".to_vec())));
+    info.set(b"Supplement".to_vec(), Object::Int(0));
+    let mut desc = Dict::new();
+    desc.set(b"Subtype".to_vec(), Object::name("CIDFontType0"));
+    desc.set(b"CIDSystemInfo".to_vec(), Object::Dict(info));
+    desc.set(b"DW".to_vec(), Object::Int(1000));
+    desc.set(b"FontDescriptor".to_vec(), Object::Dict(descriptor));
+    let f = font(
+        &mut doc,
+        vec![
+            ("Subtype", Object::name("Type0")),
+            ("BaseFont", Object::name("AAAAAB+AppleSDGothicNeo-Regular")),
+            ("Encoding", Object::name("Identity-H")),
+            ("DescendantFonts", Object::Array(vec![Object::Dict(desc)])),
+        ],
+    );
+    let m = Metrics::from_dict(&doc, &f);
+    assert_eq!(m.encode("한국어"), Some(b"\x0c\xe0\x04\xb4\x09\xaf".to_vec()));
+    assert_eq!(m.encode("부"), None, "부 (Korea1 CID 0x0817) is not in the subset");
+}

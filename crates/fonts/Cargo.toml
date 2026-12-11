@@ -13,6 +13,8 @@ workspace = true
 craft-fonts-build = { workspace = true }
 craft-pdf = { workspace = true }
 pdfcraft-cos = { workspace = true }
+# The Adobe collections' UCS2 CMaps, for CID fonts without /ToUnicode; already in the tree via hayro-interpret.
+hayro-cmap = "=0.1.0"
 # Glyph outlines of the bundled script font (typed signatures); already in the tree via egui.
 skrifa = "0.44"
 # Arabic shaping for text written into PDFs; already in the tree via egui, on the same read-fonts.

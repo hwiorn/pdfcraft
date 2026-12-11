@@ -6446,6 +6446,7 @@ dependencies = [
  "craft-fonts-build",
  "craft-pdf",
  "harfrust 0.12.0",
+ "hayro-cmap",
  "pdfcraft-cos",
  "skrifa 0.44.0",
  "unicode-bidi",

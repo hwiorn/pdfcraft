@@ -332,6 +332,11 @@ fn composite_outlines_and_glyphless(
         let glyphless = skrifa::FontRef::from_index(&bytes, 0).ok().and_then(|face| only_outlined_gid(&face)) == Some(mapped_gid);
         return (Vec::new(), glyphless);
     }
+    // A CID-keyed CFF subset (`FontFile3`, as macOS Quartz and xdvipdfmx write CJK) lists the
+    // CIDs it kept in its charset; without them /DW would claim every CID of the collection.
+    if let Some(cids) = cff_charset_cids(doc, &descendant, reads) {
+        return (cids, false);
+    }
     let Some(bytes) = font_file2(doc, reads) else { return (Vec::new(), false) };
     let Some(loca) = skrifa::FontRef::from_index(&bytes, 0).ok().and_then(|face| face.loca(None).ok()) else { return (Vec::new(), false) };
     let outlined = |gid: u32| loca.get_raw(gid as usize).zip(loca.get_raw(gid as usize + 1)).is_some_and(|(start, end)| end > start);
@@ -357,6 +362,21 @@ fn composite_outlines_and_glyphless(
         }
         Some(_) => (Vec::new(), false),
     }
+}
+
+/// The CIDs (bar `.notdef`) a bare CID-keyed CFF `FontFile3` program has glyphs for, as a
+/// [`bit_set_below_64k`]; `None` when the descendant has no such program.
+fn cff_charset_cids(doc: &Document, descendant: &Dict, reads: &mut Reads<'_>) -> Option<Vec<u64>> {
+    let program = dict(doc, descendant.get(b"FontDescriptor")).and_then(|d| d.get(b"FontFile3").cloned())?;
+    let program = doc.resolve(&program);
+    let Object::Stream(stream) = program.as_ref() else { return None };
+    if stream.dict.name(b"Subtype") != Some(b"CIDFontType0C".as_slice()) {
+        return None;
+    }
+    let bytes = reads.decode(stream, MAX_SFNT)?;
+    let cff = skrifa::raw::ps::cff::CffFontRef::new_cff(&bytes, 0, None).ok().filter(|f| f.is_cid())?;
+    let charset = cff.charset()?;
+    Some(bit_set_below_64k(charset.iter().filter(|(gid, _)| gid.to_u32() != 0).map(|(_, cid)| u32::from(cid.to_u16()))))
 }
 
 /// A simple font with no `/Widths` is drawn (and found by text search) with its embedded
@@ -1916,7 +1936,44 @@ fn unicode_map(doc: &Document, font: &Dict, composite: bool, reads: &mut Reads<'
         }
         _ => {}
     }
+    if composite {
+        out.encoding.extend(collection_ucs2(doc, font));
+    }
     out
+}
+
+/// CID → Unicode from the character collection's UCS2 CMap (ISO 32000-2 §9.10.2) for an
+/// Identity-H/V font of an Adobe collection (Japan1, GB1, CNS1, Korea1), whose codes are its CIDs.
+/// macOS Quartz and xdvipdfmx write Korean so, with no `/ToUnicode`. It sits under any ToUnicode
+/// entry, as in the renderer's text layer (vendored hayro-interpret patch (84)): keep both alike.
+fn collection_ucs2(doc: &Document, font: &Dict) -> HashMap<u32, String> {
+    use hayro_cmap::{BfString, CMap, CMapName};
+    let identity = matches!(font.get(b"Encoding").map(|e| doc.resolve(e)).as_deref(), Some(Object::Name(n)) if matches!(n.as_slice(), b"Identity-H" | b"Identity-V"));
+    let descendant = font.get(b"DescendantFonts").map(|d| doc.resolve(d)).and_then(|d| d.as_array().and_then(|a| a.first().cloned())).map(|d| doc.resolve(&d));
+    let info = descendant.as_deref().and_then(Object::as_dict).and_then(|d| d.get(b"CIDSystemInfo")).map(|i| doc.resolve(i));
+    let text = |key: &[u8]| match info.as_deref().and_then(Object::as_dict).and_then(|i| i.get(key)).map(|v| doc.resolve(v)).as_deref() {
+        Some(Object::String(s)) => Some(s.bytes.clone()),
+        _ => None,
+    };
+    let name: &[u8] = match (text(b"Registry").as_deref(), text(b"Ordering").as_deref()) {
+        (Some(b"Adobe"), Some(b"Japan1")) => b"Adobe-Japan1-UCS2",
+        (Some(b"Adobe"), Some(b"GB1")) => b"Adobe-GB1-UCS2",
+        (Some(b"Adobe"), Some(b"CNS1")) => b"Adobe-CNS1-UCS2",
+        (Some(b"Adobe"), Some(b"Korea1")) => b"Adobe-Korea1-UCS2",
+        _ => return HashMap::new(),
+    };
+    let Some(cmap) = identity.then(|| hayro_cmap::load_embedded(CMapName::from_bytes(name))).flatten().and_then(|data| CMap::parse(data, hayro_cmap::load_embedded)) else {
+        return HashMap::new();
+    };
+    (1..=0xFFFF)
+        .filter_map(|cid| {
+            let t = match cmap.lookup_bf_string(cid)? {
+                BfString::Char(c) => c.to_string(),
+                BfString::String(s) => s,
+            };
+            (!t.chars().any(char::is_control)).then_some((cid, t))
+        })
+        .collect()
 }
 
 /// A ToUnicode CMap mapping each two-byte code to the same UTF-16 code unit, leaving out the
