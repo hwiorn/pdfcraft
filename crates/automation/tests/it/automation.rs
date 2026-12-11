@@ -1052,7 +1052,15 @@ fn explicit_font_and_disjoint_ranges_save_reopen_through_tools() {
     ok(&mut a, "doc_save", json!({"doc":id,"path":"edited.pdf"}));
     let reopened = ok(&mut a, "doc_open", json!({"path":"edited.pdf"}))["doc"].as_u64().unwrap();
     let saved = ok(&mut a, "text_lines", json!({"doc":reopened,"page":1}));
-    assert_eq!(lines, saved);
+    // The file holds a subset of the font, named with a subset tag (ISO 32000-2 §9.9.2).
+    let mut untagged = saved.clone();
+    for line in untagged["lines"].as_array_mut().unwrap() {
+        let font = line["font"].as_str().unwrap();
+        let (tag, name) = font.split_once('+').unwrap_or_else(|| panic!("{font} has no subset tag"));
+        assert!(tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()), "{font}");
+        line["font"] = json!(name);
+    }
+    assert_eq!(lines, untagged);
     assert_eq!(rendered, a.call("page_render", &json!({"doc":reopened,"page":1,"dpi":72})).unwrap());
     let before = saved.clone();
     assert!(a.call("text_edit", &json!({"doc":reopened,"page":1,"paragraph":1,"text":"é test","ranges":[{"range":[1,2],"size":18}]})).is_err());
@@ -16607,4 +16615,89 @@ fn image_pages_go_on_a_chosen_paper_size_through_every_create_tool() {
     let image_page = size(&mut a, doc_mixed, last);
     assert!(close(image_page, A4) || close(image_page, (A4.1, A4.0)), "the image page did go on the sheet: {image_page:?}");
     assert!(pages.len() > 2, "all three sources contributed pages: {}", pages.len());
+}
+
+/// Korean faces installed on this machine that the office-reader editor embeds for Korean edits:
+/// CID-keyed CFF faces (Noto Sans KR, and Noto Sans CJK KR with all 65,535 glyphs, alone or as a
+/// face of the collection) and a TrueType face (Nanum Gothic), as (file, face index).
+fn installed_korean_faces() -> Vec<(PathBuf, u32)> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    [
+        (home.join("Library/Fonts/NotoSansKR-Regular.otf"), 0),
+        (PathBuf::from("/Library/Fonts/NotoSansKR-Regular.otf"), 0),
+        (home.join("Library/Fonts/NotoSansCJKkr-Regular.otf"), 0),
+        (PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"), 1),
+        (home.join("Library/Fonts/NanumGothic-Regular.ttf"), 0),
+        (PathBuf::from("/usr/share/fonts/truetype/nanum/NanumGothic.ttf"), 0),
+    ]
+    .into_iter()
+    .filter(|(path, _)| path.is_file())
+    .collect()
+}
+
+/// The 1-based number of the first line of page 1 holding `needle`, and its text.
+fn line_with(a: &mut Automation, doc: u64, needle: &str) -> (usize, String) {
+    let lines = ok(a, "text_lines", json!({"doc":doc,"page":1}));
+    lines["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .find_map(|(i, l)| l["text"].as_str().filter(|t| t.contains(needle)).map(|t| (i + 1, t.to_owned())))
+        .unwrap_or_else(|| panic!("no line holds {needle}: {lines}"))
+}
+
+/// Replace `from` with `to` in the line holding `from`, in face `face` of the installed font
+/// `font` (copied into the work folder), as the office-reader editor does.
+fn edit_korean_line(a: &mut Automation, doc: u64, font: &str, face: u32, from: &str, to: &str) {
+    let (line, text) = line_with(a, doc, from);
+    let imported = ok(a, "text_font_import", json!({"doc":doc,"page":1,"path":font,"installed":true,"face":face}));
+    let resource = imported["resource"].as_str().unwrap().to_owned();
+    ok(a, "text_edit", json!({"doc":doc,"page":1,"line":line,"text":text.replace(from, to),"font_resource":resource}));
+}
+
+#[test]
+fn a_korean_line_edited_in_an_installed_face_saves_only_the_glyphs_it_shows() {
+    let faces = installed_korean_faces();
+    if faces.is_empty() {
+        eprintln!("skipped: no installed Korean face");
+        return;
+    }
+    for (path, face) in faces {
+        let dir = workdir("korean-subset");
+        std::fs::write(dir.join("k.pdf"), include_bytes!("../fixtures/korean-cupsfilter.pdf")).unwrap();
+        let font = format!("installed.{}", path.extension().unwrap().to_string_lossy());
+        std::fs::copy(&path, dir.join(&font)).unwrap();
+        let program = std::fs::metadata(&path).unwrap().len();
+        let mut a = auto(&dir);
+        let id = ok(&mut a, "doc_open", json!({"path":"k.pdf"}))["doc"].as_u64().unwrap();
+        edit_korean_line(&mut a, id, &font, face, "서울특별시", "부산광역시");
+        let (_, edited) = line_with(&mut a, id, "부산광역시");
+        let (w, h, drawn) = a.render_pixels(id, 1, 2.0).unwrap();
+        ok(&mut a, "doc_save", json!({"doc":id,"path":"edited.pdf"}));
+        let size = std::fs::metadata(dir.join("edited.pdf")).unwrap().len();
+        assert!(size < 200_000, "{}: the edit saved {size} bytes (the installed program is {program})", path.display());
+
+        // A fresh session, with no installed face registered: the embedded subset alone draws
+        // the new glyphs exactly as the complete program did, and the text reads back.
+        let mut b = auto(&dir);
+        let id = ok(&mut b, "doc_open", json!({"path":"edited.pdf"}))["doc"].as_u64().unwrap();
+        assert_eq!(line_with(&mut b, id, "부산광역시").1, edited, "{}", path.display());
+        let (rw, rh, reopened) = b.render_pixels(id, 1, 2.0).unwrap();
+        assert_eq!((rw, rh), (w, h));
+        assert!(drawn.as_ref() == reopened.as_ref(), "{}: the subset draws what the complete program drew", path.display());
+
+        // A second edit after reopening adds characters the subset does not have.
+        edit_korean_line(&mut b, id, &font, face, "부산광역시", "부산광역시 해운대구");
+        let (_, again) = line_with(&mut b, id, "해운대구");
+        let (_, _, drawn) = b.render_pixels(id, 1, 2.0).unwrap();
+        ok(&mut b, "doc_save", json!({"doc":id,"path":"again.pdf"}));
+        let size = std::fs::metadata(dir.join("again.pdf")).unwrap().len();
+        assert!(size < 200_000, "{}: the second edit saved {size} bytes", path.display());
+        let mut c = auto(&dir);
+        let id = ok(&mut c, "doc_open", json!({"path":"again.pdf"}))["doc"].as_u64().unwrap();
+        assert_eq!(line_with(&mut c, id, "해운대구").1, again, "{}", path.display());
+        assert!(drawn.as_ref() == c.render_pixels(id, 1, 2.0).unwrap().2.as_ref(), "{}: the second subset draws its new glyphs", path.display());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

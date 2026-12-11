@@ -85,11 +85,14 @@ pub(crate) fn renderer_password(bytes: &[u8]) -> String {
 /// fields with the Password flag (or XFA `<passwordEdit/>` fields in the datasets), or `cos`
 /// itself when it holds none. ISO 32000-2 §12.7.5.3, Table 231 (a note to the Password flag):
 /// "it is imperative that PDF processors never store the value of the text field in the PDF file
-/// if this flag is set". The open document keeps them in memory.
+/// if this flag is set". The open document keeps them in memory. The complete font programs edits
+/// embedded are written as subsets of the glyphs the content shows (`save_subset`); the open
+/// document and its undo states keep them complete.
 pub(crate) fn writable(cos: &pdfcraft_cos::Document) -> Result<std::borrow::Cow<'_, pdfcraft_cos::Document>, EditError> {
     let has_form_pw = pdfcraft_forms::has_password_values(cos);
     let has_xfa_pw = pdfcraft_xfa::has_password_values(cos);
-    if !has_form_pw && !has_xfa_pw {
+    let complete_fonts = pdfcraft_fonts::save_subset::needed(cos);
+    if !has_form_pw && !has_xfa_pw && !complete_fonts {
         return Ok(std::borrow::Cow::Borrowed(cos));
     }
     let mut copy = cos.clone();
@@ -98,6 +101,9 @@ pub(crate) fn writable(cos: &pdfcraft_cos::Document) -> Result<std::borrow::Cow<
     }
     if has_xfa_pw {
         pdfcraft_xfa::clear_password_values(&mut copy).map_err(|e| EditError::Write(e.to_string()))?;
+    }
+    if complete_fonts {
+        pdfcraft_fonts::save_subset::subset(&mut copy);
     }
     Ok(std::borrow::Cow::Owned(copy))
 }

@@ -14,6 +14,7 @@ pub mod embedding;
 pub mod fallback;
 pub mod pdf;
 pub mod plan;
+pub mod save_subset;
 mod script;
 pub mod shaped_text;
 mod shaping;

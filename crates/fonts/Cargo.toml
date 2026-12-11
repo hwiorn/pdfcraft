@@ -11,7 +11,7 @@ workspace = true
 [dependencies]
 # `EmbeddedFace`, the type of the generated `CRAFT_FONTS` table (and the manifest parser `tests/build_input.rs` runs).
 craft-fonts-build = { workspace = true }
-craft-pdf = { workspace = true }
+craft-pdf = { workspace = true, features = ["content"] }
 pdfcraft-cos = { workspace = true }
 # The Adobe collections' UCS2 CMaps, for CID fonts without /ToUnicode; already in the tree via hayro-interpret.
 hayro-cmap = "=0.1.0"
@@ -20,6 +20,9 @@ skrifa = "0.44"
 # Arabic shaping for text written into PDFs; already in the tree via egui, on the same read-fonts.
 harfrust = "0.12"
 unicode-bidi = "0.3"
+# Subsets the complete installed programs edits embed, for the file a save writes (`save_subset`);
+# the subsetter the craft stack's other writers use. No variable fonts: those are refused.
+subsetter = { version = "0.2.6", default-features = false }
 
 [build-dependencies]
 # `build.rs` reads each craft-fonts manifest with its parser, so the table carries the face index and role.
