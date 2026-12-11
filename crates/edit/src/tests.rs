@@ -3514,8 +3514,8 @@ fn japanese_fallback_split_across_fonts_keeps_order_and_positions() {
     let replacement = "見商御見";
     let mut whole = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
     let mut split = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
-    text::replace_line_with_limit(&mut whole, 0, 0, replacement, 240).unwrap();
-    text::replace_line_with_limit(&mut split, 0, 0, replacement, 2).unwrap();
+    text::replace_line_with_limit(&mut whole, 0, 0, replacement, 240, None).unwrap();
+    text::replace_line_with_limit(&mut split, 0, 0, replacement, 2, None).unwrap();
     let (whole, split) = (reopen(&whole), reopen(&split));
     assert_eq!(fallback_fonts(&whole).len(), 1);
     assert_eq!(fallback_fonts(&split).len(), 2);
@@ -3541,13 +3541,13 @@ fn japanese_fallback_switches_font_only_between_runs() {
     }
     let alternating = "見商".repeat(500);
     let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
-    text::replace_line_with_limit(&mut doc, 0, 0, &alternating, 1).unwrap();
+    text::replace_line_with_limit(&mut doc, 0, 0, &alternating, 1, None).unwrap();
     let reopened = reopen(&doc);
     assert_eq!(text::text_lines(&reopened, 0).unwrap()[0].text, alternating);
     let content = String::from_utf8_lossy(&page_content_bytes(&reopened, 0)).into_owned();
     assert_eq!(content.matches(" Tf").count(), 1000 + 2, "1000 runs, the F2 switch before and after");
     let mut doc = text_page("BT /F2 12 Tf 72 700 Td (ab) Tj ET");
-    text::replace_line_with_limit(&mut doc, 0, 0, "見見見", 1).unwrap();
+    text::replace_line_with_limit(&mut doc, 0, 0, "見見見", 1, None).unwrap();
     let content = String::from_utf8_lossy(&page_content_bytes(&reopen(&doc), 0)).into_owned();
     assert_eq!(content.matches(" Tf").count(), 1 + 1 + 1, "{content}");
 }
@@ -11032,6 +11032,46 @@ fn a_new_character_comes_from_the_source_fonts_own_embedded_program() {
             "{to}: the source program draws it"
         );
     }
+}
+
+#[test]
+fn a_line_edit_in_a_chosen_resource_draws_only_that_line_in_it() {
+    let inter = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td (First line) Tj 0 -14 Td (Second line) Tj ET");
+    let resource = text::register_text_font(&mut doc, 0, inter).unwrap();
+    let before = page_content_bytes(&doc, 0);
+    assert!(text::replace_line_in(&mut doc, 0, 0, "First", Some("NoSuchFont")).is_err(), "an unknown resource");
+    assert!(text::replace_line_in(&mut doc, 0, 0, "\u{D55C}\u{AE00}", Some(&resource)).is_err(), "Inter has no Hangul");
+    assert_eq!(page_content_bytes(&doc, 0), before, "a refusal leaves the page untouched");
+    let typed = "Fïrst lĭne ŋ";
+    let edit = text::replace_line_in(&mut doc, 0, 0, typed, Some(&resource)).unwrap();
+    assert_eq!(edit.substituted, None);
+    let lines = text::text_lines(&reopen(&doc), 0).unwrap();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!((lines[0].text.as_str(), lines[0].font.as_str()), (typed, resource.as_str()));
+    assert_eq!((lines[1].text.as_str(), lines[1].font.as_str()), ("Second line", "F1"), "the next line keeps its font");
+    assert!((lines[0].rect[0] - 72.0).abs() < 0.01 && (lines[0].size - 12.0).abs() < 0.01, "{:?}", lines[0]);
+}
+
+#[test]
+fn an_installed_font_registers_without_the_document_licence_policy() {
+    let mut inter = include_bytes!("../../../assets/fonts/Inter-Regular.ttf").to_vec();
+    let wide: Vec<u8> = "Open Font".encode_utf16().flat_map(u16::to_be_bytes).collect();
+    for needle in [wide.as_slice(), b"Open Font".as_slice()] {
+        while let Some(at) = inter.windows(needle.len()).position(|w| w == needle) {
+            inter[at..at + needle.len()].fill(b'x');
+        }
+    }
+    let mut doc = text_page("BT /F1 12 Tf 72 700 Td (Stable text) Tj ET");
+    let before = doc.object_numbers().len();
+    assert!(text::register_text_font(&mut doc, 0, &inter).is_err(), "document input must declare an open licence");
+    assert_eq!(doc.object_numbers().len(), before, "a refusal leaves the document untouched");
+    let resource = text::register_installed_font(&mut doc, 0, &inter).unwrap();
+    let typed = "Stable text, now edited";
+    let style = text::BlockStyle { resource: Some(resource), ..Default::default() };
+    text::rewrite_block(&mut doc, 0, 0, Some(typed), &style).unwrap();
+    assert_eq!(text::text_blocks(&reopen(&doc), 0).unwrap()[0].editor_text, typed);
+    assert!(text::register_installed_font(&mut doc, 0, b"not a font").is_err());
 }
 
 #[test]

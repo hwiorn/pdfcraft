@@ -49,7 +49,7 @@ pub use blocks::{
     replace_block, text_blocks,
 };
 use blocks::{kept_words, paragraph_separator, row_break};
-pub use editor::{TextEditLayout, TextEditorFont, register_text_font, text_edit_layout, text_editor_fonts};
+pub use editor::{TextEditLayout, TextEditorFont, register_installed_font, register_text_font, text_edit_layout, text_editor_fonts};
 use editor::{builtin_thai_choice, layout_draft};
 use fallback::{
     MAX_TYPE3_GLYPHS, Type3Glyph, fallback_face, needs_type3, no_fallback_font, no_glyph_for, same_base_font, same_font, source_encodes,
@@ -71,7 +71,7 @@ pub(crate) use lines::{
 };
 pub use lines::{MAX_FORM_DEPTH, MAX_FORM_VISITS, glyph_text_lines, glyph_text_lines_with_blank_clips, text_lines};
 use lines::{page_dict, word_lines};
-pub use rewrite::{LineEdit, replace_line, rewrite_block};
+pub use rewrite::{LineEdit, replace_line, replace_line_in, rewrite_block};
 use rewrite::{coincident_ops, rewrite_block_from};
 pub(crate) use rewrite::{paragraph_ops, reveal_ops, selectable_blocks, show_starts, translate_blocks};
 #[cfg(test)]

@@ -22,12 +22,131 @@
 //! 3. craft-fonts holds that exact family. Never another family — see [`crate::embedding`].
 //! 4. The descendant font's `/CIDSystemInfo /Ordering` names a script, and craft-fonts has a face
 //!    for it. Today that means Adobe-Japan1.
-//! 5. The ordering names a script we have **no** licensed face for (GB1, CNS1, Korea1). There is
-//!    no honest substitute, so the chain reports none: the caller draws nothing and can say why.
+//! 5. The ordering names a script we have **no** licensed face for (GB1, CNS1, Korea1). When the
+//!    application registered one of the user's installed faces for that script
+//!    ([`set_installed_face`]), that face stands in; otherwise there is no honest substitute, so
+//!    the chain reports none: the caller draws nothing and can say why. A font that is not
+//!    embedded and names a Korean family (Batang, Gulim, HCR Dotum, ...) also takes the registered
+//!    Korean face before the flags are consulted.
 //! 6. Otherwise, the nearest of the standard 14 by `/FontDescriptor /Flags` — serif, fixed pitch,
 //!    bold and italic. This step always succeeds, so a simple font is never left without a face.
 
+use std::sync::{Arc, PoisonError, RwLock};
+
+use skrifa::MetadataProvider as _;
+
 use crate::{EmbeddedFace, Std14};
+
+/// A script the application can register an installed face for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InstalledScript {
+    Korean,
+}
+
+impl InstalledScript {
+    /// A character a face for the script must have: 한 (Hangul).
+    fn probe(self) -> char {
+        match self {
+            Self::Korean => '\u{D55C}',
+        }
+    }
+}
+
+/// One of the user's installed faces, registered by the application to stand in for text of its
+/// script that a document does not embed a font for. Drawn on screen and in rasters only; it is
+/// never written into a document by the substitution chain.
+#[derive(Clone)]
+pub struct InstalledFace {
+    /// The face's name, for reports.
+    pub name: String,
+    /// The font file, which may be a collection.
+    pub bytes: Arc<Vec<u8>>,
+    /// The face's index in `bytes` (0 for a standalone font).
+    pub index: u32,
+}
+
+impl std::fmt::Debug for InstalledFace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "InstalledFace({} #{})", self.name, self.index)
+    }
+}
+
+impl InstalledFace {
+    /// A face read from `bytes` at `index`, refused when it is not a font or has no glyph for
+    /// `script`. The name is the face's own full name.
+    pub fn new(script: InstalledScript, bytes: Arc<Vec<u8>>, index: u32) -> Result<Self, String> {
+        let font = skrifa::FontRef::from_index(&bytes, index).map_err(|e| format!("not a usable font face: {e}"))?;
+        if font.charmap().map(script.probe()).is_none_or(|g| g.to_u32() == 0) {
+            return Err(format!("the face has no {script:?} glyphs"));
+        }
+        let name = font
+            .localized_strings(skrifa::string::StringId::FULL_NAME)
+            .find(|s| s.language() == Some("en"))
+            .or_else(|| font.localized_strings(skrifa::string::StringId::FULL_NAME).next())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        Ok(Self { name, bytes, index })
+    }
+}
+
+/// The installed faces the application registered, per script.
+#[derive(Clone, Debug, Default)]
+pub struct InstalledFaces {
+    pub korean: Option<InstalledFace>,
+}
+
+impl InstalledFaces {
+    /// The face registered for `script`.
+    pub fn get(&self, script: InstalledScript) -> Option<&InstalledFace> {
+        match script {
+            InstalledScript::Korean => self.korean.as_ref(),
+        }
+    }
+}
+
+static INSTALLED: RwLock<InstalledFaces> = RwLock::new(InstalledFaces { korean: None });
+
+/// Register (or with `None`, clear) the installed face that stands in for `script` in every
+/// document this process renders or inspects.
+pub fn set_installed_face(script: InstalledScript, face: Option<InstalledFace>) {
+    let mut faces = INSTALLED.write().unwrap_or_else(PoisonError::into_inner);
+    match script {
+        InstalledScript::Korean => faces.korean = face,
+    }
+}
+
+/// The installed faces registered now.
+pub fn installed_faces() -> InstalledFaces {
+    INSTALLED.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// The script of a font that is not embedded, from its CID ordering or else its family name:
+/// Korea1 (and the `KR` spelling), or a Korean family name such as Batang, Gulim, Dotum, Gungsuh,
+/// Malgun Gothic, the HY and Hancom (HCR) families, Nanum, Apple SD Gothic Neo or AppleMyungjo.
+pub fn installed_script_of(base_font: &str, ordering: Option<&str>) -> Option<InstalledScript> {
+    if matches!(ordering, Some("Korea1" | "KR")) {
+        return Some(InstalledScript::Korean);
+    }
+    let name = base_font.rsplit('+').next().unwrap_or(base_font).to_ascii_lowercase();
+    let families = [
+        "batang",
+        "gulim",
+        "dotum",
+        "gungsuh",
+        "malgun",
+        "hcr",
+        "hygothic",
+        "hymyeongjo",
+        "hygraphic",
+        "hyheadline",
+        "nanum",
+        "applesdgothic",
+        "applemyungjo",
+        "applegothic",
+        "kopub",
+    ];
+    families.iter().any(|f| name.contains(f)).then_some(InstalledScript::Korean)
+}
 
 /// What a font dictionary asks for, as far as the dictionary alone can say.
 #[derive(Clone, Copy, Debug, Default)]
@@ -54,6 +173,8 @@ pub enum Face {
     Standard14(Std14),
     /// A face from the optional craft-fonts build input.
     Craft(&'static EmbeddedFace),
+    /// The installed face the application registered for this script ([`set_installed_face`]).
+    Installed(InstalledScript),
     /// No face at all. The caller must draw nothing rather than draw the wrong glyphs.
     None,
 }
@@ -66,6 +187,7 @@ impl PartialEq for Face {
             // craft-fonts entries are unique statics, so identity is the comparison that means
             // what we want: two styles of one family are different faces and must not be equal.
             (Self::Craft(a), Self::Craft(b)) => std::ptr::eq(*a, *b),
+            (Self::Installed(a), Self::Installed(b)) => a == b,
             _ => false,
         }
     }
@@ -80,6 +202,7 @@ impl std::fmt::Debug for Face {
             Self::Standard14(s) => write!(f, "Standard14({})", s.base_font()),
             // The name, never the bytes.
             Self::Craft(c) => write!(f, "Craft({})", c.name()),
+            Self::Installed(s) => write!(f, "Installed({s:?})"),
             Self::None => f.write_str("None"),
         }
     }
@@ -99,6 +222,8 @@ pub enum Why {
     ExactCraftFamily,
     /// A craft-fonts face for the script named by `/CIDSystemInfo /Ordering`.
     ScriptFace,
+    /// The user's installed face the application registered for the font's script.
+    InstalledScriptFace,
     /// The ordering names a script with no licensed face available.
     NoFaceForScript,
     /// The nearest standard-14 face by descriptor flags.
@@ -116,6 +241,7 @@ impl Why {
             }
             Self::ExactCraftFamily => "this exact family is available, so no other family was chosen",
             Self::ScriptFace => "substituted by a face for the script the font declares",
+            Self::InstalledScriptFace => "substituted by the installed face chosen for this script on this machine; shown only, never embedded",
             Self::NoFaceForScript => {
                 "no licensed face is available for the script this font declares, so nothing is drawn for it \
                  rather than the wrong glyphs"
@@ -140,10 +266,16 @@ pub struct Substitution {
 impl Substitution {
     /// The chosen face's name, for a report. `None` when nothing was chosen.
     pub fn face_name(&self) -> Option<String> {
+        self.face_name_in(&installed_faces())
+    }
+
+    /// [`Self::face_name`], naming an installed face from `installed`.
+    pub fn face_name_in(&self, installed: &InstalledFaces) -> Option<String> {
         match self.face {
             Face::Embedded => None,
             Face::Standard14(f) => Some(f.base_font().to_owned()),
             Face::Craft(f) => Some(f.name()),
+            Face::Installed(s) => installed.get(s).map(|f| f.name.clone()),
             Face::None => None,
         }
     }
@@ -166,7 +298,13 @@ fn script_for(ordering: &str) -> Option<&'static str> {
 ///
 /// See the module documentation for the order and the reasoning behind each step.
 pub fn substitute(req: &Request<'_>) -> Substitution {
+    substitute_in(req, &installed_faces())
+}
+
+/// [`substitute`] with the installed faces `installed` instead of the registered ones.
+pub fn substitute_in(req: &Request<'_>, installed: &InstalledFaces) -> Substitution {
     let at = |face, why| Substitution { face, why };
+    let registered = (!req.embedded).then(|| installed_script_of(req.base_font, req.ordering)).flatten().filter(|s| installed.get(*s).is_some());
     if req.embedded {
         return at(Face::Embedded, Why::Embedded);
     }
@@ -180,11 +318,16 @@ pub fn substitute(req: &Request<'_>) -> Substitution {
         return at(Face::Craft(f), Why::ExactCraftFamily);
     }
     if let Some(script) = req.ordering.and_then(script_for) {
-        // A script we hold a face for; otherwise there is no honest substitute to offer.
-        return match crate::CRAFT_FONTS.iter().find(|f| f.has_script(script)) {
-            Some(f) => at(Face::Craft(f), Why::ScriptFace),
-            None => at(Face::None, Why::NoFaceForScript),
+        // A script we hold a face for, else the user's installed face for it; otherwise there is
+        // no honest substitute to offer.
+        return match (crate::CRAFT_FONTS.iter().find(|f| f.has_script(script)), registered) {
+            (Some(f), _) => at(Face::Craft(f), Why::ScriptFace),
+            (None, Some(s)) => at(Face::Installed(s), Why::InstalledScriptFace),
+            (None, None) => at(Face::None, Why::NoFaceForScript),
         };
+    }
+    if let Some(s) = registered {
+        return at(Face::Installed(s), Why::InstalledScriptFace);
     }
     at(Face::Standard14(style_matched(req.flags)), Why::StyleMatched)
 }
@@ -330,6 +473,55 @@ mod tests {
         assert!(!s.why.is_faithful(), "a substitution is never faithful");
     }
 
+    /// The smallest sfnt a face can be read from: a table directory and one `cmap` (format 4)
+    /// that maps 한 to glyph 1.
+    fn hangul_face() -> Vec<u8> {
+        let words = |w: &[u16]| w.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+        let delta = 1_u16.wrapping_sub(0xD55C);
+        let subtable = words(&[4, 32, 0, 4, 4, 1, 0, 0xD55C, 0xFFFF, 0, 0xD55C, 0xFFFF, delta, 1, 0, 0]);
+        let mut cmap = words(&[0, 1, 3, 1, 0, 12]);
+        cmap.extend(subtable);
+        let mut font = words(&[1, 0, 1, 16, 0, 0]);
+        font.extend_from_slice(b"cmap");
+        font.extend_from_slice(&0_u32.to_be_bytes());
+        font.extend_from_slice(&28_u32.to_be_bytes());
+        font.extend_from_slice(&u32::try_from(cmap.len()).unwrap().to_be_bytes());
+        font.extend(cmap);
+        font
+    }
+
+    #[test]
+    fn an_installed_face_must_have_the_scripts_glyphs() {
+        let latin = Arc::new(crate::INTER_REGULAR.to_vec());
+        assert!(InstalledFace::new(InstalledScript::Korean, latin, 0).is_err(), "Inter has no Hangul");
+        assert!(InstalledFace::new(InstalledScript::Korean, Arc::new(b"no font".to_vec()), 0).is_err());
+        let face = InstalledFace::new(InstalledScript::Korean, Arc::new(hangul_face()), 0).unwrap();
+        assert_eq!(face.name, "", "the face has no name table");
+        assert!(InstalledFace::new(InstalledScript::Korean, Arc::new(hangul_face()), 1).is_err(), "no face 1");
+    }
+
+    #[test]
+    fn a_registered_korean_face_stands_in_for_korean_fonts_only() {
+        let mut face = InstalledFace::new(InstalledScript::Korean, Arc::new(hangul_face()), 0).unwrap();
+        face.name = "Test Hangul".into();
+        let installed = InstalledFaces { korean: Some(face) };
+        let none = InstalledFaces::default();
+        for (base, ordering) in
+            [("HYGoThic-Medium", Some("Korea1")), ("Whatever", Some("KR")), ("ABCDEF+Batang", None), ("HCRDotum", Some("Identity"))]
+        {
+            let s = substitute_in(&req(base, false, 0, ordering), &installed);
+            assert_eq!(s, Substitution { face: Face::Installed(InstalledScript::Korean), why: Why::InstalledScriptFace }, "{base}");
+            assert_eq!(s.face_name_in(&installed).as_deref(), Some("Test Hangul"), "{base}");
+            assert!(!s.why.is_faithful());
+            assert_ne!(substitute_in(&req(base, false, 0, ordering), &none).why, Why::InstalledScriptFace, "{base}: nothing registered");
+            assert_eq!(substitute_in(&req(base, true, 0, ordering), &installed).why, Why::Embedded, "{base}: embedded wins");
+        }
+        // Other scripts and Latin names keep their own steps.
+        assert_eq!(substitute_in(&req("SomeCJKFont", false, 0, Some("GB1")), &installed).why, Why::NoFaceForScript);
+        assert_eq!(substitute_in(&req("Helvetica", false, 0, None), &installed).why, Why::NamedStandard14);
+        assert_eq!(substitute_in(&req("HouseGrotesk", false, 0, None), &installed).why, Why::StyleMatched);
+    }
+
     #[test]
     fn every_why_has_a_distinct_usable_note() {
         let all = [
@@ -338,6 +530,7 @@ mod tests {
             Why::NameHintedStandard14,
             Why::ExactCraftFamily,
             Why::ScriptFace,
+            Why::InstalledScriptFace,
             Why::NoFaceForScript,
             Why::StyleMatched,
         ];

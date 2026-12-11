@@ -132,7 +132,10 @@ impl RenderConfig {
             annotation_overrides: self.annotations.clone(),
             appearance_overrides: self.appearances.clone(),
             font_resolver: Arc::new(move |query| {
-                japanese_fallback(query).or_else(|| system_fonts.then(|| system_fallback(query)).flatten()).or_else(|| standard(query))
+                japanese_fallback(query)
+                    .or_else(|| installed_fallback(query, &pdfcraft_fonts::fallback::installed_faces()))
+                    .or_else(|| system_fonts.then(|| system_fallback(query)).flatten())
+                    .or_else(|| standard(query))
             }),
             jbig2_work: self.jbig2_work.unwrap_or(defaults.jbig2_work),
             ..defaults
@@ -165,6 +168,23 @@ fn japanese_fallback(query: &FontQuery) -> Option<(FontData, u32)> {
         }
     }?;
     Some((Arc::new(face.bytes), 0))
+}
+
+/// The installed face the application registered (`pdfcraft_fonts::fallback::set_installed_face`)
+/// for a font the PDF doesn't embed whose collection (Adobe-Korea1) or family name is of that
+/// face's script. The user chose that face on their own machine, so unlike `system_fallback` it
+/// draws in every raster; the substitution never writes it into a document. `None` for every
+/// other font and when nothing is registered.
+fn installed_fallback(query: &FontQuery, installed: &pdfcraft_fonts::fallback::InstalledFaces) -> Option<(FontData, u32)> {
+    use pdfcraft_fonts::fallback::{InstalledScript, installed_script_of};
+    let FontQuery::Fallback(f) = query else { return None };
+    let script = match f.character_collection.as_ref().map(|c| &c.family) {
+        Some(CidFamily::AdobeKorea1) => Some(InstalledScript::Korean),
+        Some(CidFamily::AdobeJapan1 | CidFamily::AdobeGB1 | CidFamily::AdobeCNS1) => None,
+        _ => installed_script_of(f.post_script_name.as_deref().unwrap_or_default(), None),
+    }?;
+    let face = installed.get(script)?;
+    Some((Arc::clone(&face.bytes) as FontData, face.index))
 }
 
 /// An installed face for a CID font of an Adobe CJK collection that the PDF doesn't embed and

@@ -34,7 +34,7 @@ pub fn covers(bytes: &[u8], text: &str) -> bool {
 /// Names come from the program, never a caller's guessed family.
 pub fn names(bytes: &[u8]) -> Result<(String, String), String> {
     use skrifa::string::StringId;
-    validate(bytes)?;
+    validate_program(bytes, MAX_INSTALLED_BYTES)?;
     let f = FontRef::new(bytes).map_err(|e| e.to_string())?;
     let name = |id| {
         f.localized_strings(id)
@@ -112,8 +112,56 @@ fn permits_editable_embedding(fs_type: u16) -> bool {
 
 /// Validate before allocating any PDF objects, so an invalid font cannot partly mutate a doc.
 pub fn validate(bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() > 16 << 20 {
-        return Err("the selected font exceeds 16 MiB".into());
+    validate_program(bytes, 16 << 20)
+}
+
+/// The largest font the user's own installed faces may be: system CJK faces are big (AppleMyungjo
+/// is 18 MB), so the 16 MiB document-input limit would refuse them.
+pub const MAX_INSTALLED_BYTES: usize = 32 << 20;
+
+/// A font the user picked from the fonts installed on their machine, to write their own document
+/// with. It is not document input from elsewhere, so the project's asset policy for shipped and
+/// supplied fonts (Adobe authorship, a declared open licence, 16 MiB) does not apply; the program
+/// checks and the font's own embedding permissions still do.
+pub fn validate_installed(bytes: &[u8]) -> Result<(), String> {
+    validate_program(bytes, MAX_INSTALLED_BYTES)
+}
+
+/// Face `index` of a TrueType/OpenType collection (`ttcf`) as a standalone font, its tables copied
+/// out of the shared collection. A standalone font is its own face 0.
+pub fn collection_face(bytes: &[u8], index: u32) -> Result<Vec<u8>, String> {
+    let be32 = |at: usize| bytes.get(at..at.checked_add(4)?).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let be16 = |at: usize| bytes.get(at..at.checked_add(2)?).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    if bytes.get(..4) != Some(b"ttcf".as_slice()) {
+        return if index == 0 { Ok(bytes.to_vec()) } else { Err("the font is not a collection; it has only face 0".into()) };
+    }
+    let count = be32(8).ok_or("the font collection header is truncated")?;
+    if index >= count {
+        return Err(format!("the font collection has {count} faces; face {index} does not exist"));
+    }
+    let start = be32(12 + 4 * index as usize).ok_or("the font collection header is truncated")? as usize;
+    let tables = usize::from(be16(start + 4).ok_or("the face's table directory is truncated")?);
+    let directory = 12 + 16 * tables;
+    let mut out = bytes.get(start..start + directory).ok_or("the face's table directory is truncated")?.to_vec();
+    for record in (0..tables).map(|i| 12 + 16 * i) {
+        let offset = be32(start + record + 8).ok_or("the face's table directory is truncated")? as usize;
+        let length = be32(start + record + 12).ok_or("the face's table directory is truncated")? as usize;
+        let data = offset.checked_add(length).and_then(|end| bytes.get(offset..end)).ok_or("a table of the face lies outside the collection")?;
+        let at = u32::try_from(out.len()).map_err(|_| "the face is too large")?;
+        out[record + 8..record + 12].copy_from_slice(&at.to_be_bytes());
+        out.extend_from_slice(data);
+        out.resize(out.len().next_multiple_of(4), 0);
+        if out.len() > MAX_INSTALLED_BYTES {
+            return Err("the face exceeds the installed-font limit".into());
+        }
+    }
+    Ok(out)
+}
+
+/// The program checks every embedded font passes, with `limit` bytes at most.
+fn validate_program(bytes: &[u8], limit: usize) -> Result<(), String> {
+    if bytes.len() > limit {
+        return Err(format!("the selected font exceeds {} MiB", limit >> 20));
     }
     let font = FontRef::new(bytes).map_err(|_| "select a standalone TrueType/OpenType font (not a font collection)")?;
     if font.fvar().is_ok() {
@@ -142,7 +190,7 @@ pub fn validate(bytes: &[u8]) -> Result<(), String> {
 /// /CIDToGIDMap and widths agree, including supplementary characters, so reopening needs no
 /// installed font. Keeping the full program also lets subsequent edits add other glyphs.
 pub fn embed(doc: &mut Document, fonts: &mut Dict, bytes: &[u8], family: &str) -> Result<String, String> {
-    validate(bytes)?;
+    validate_program(bytes, MAX_INSTALLED_BYTES)?;
     let font = FontRef::new(bytes).map_err(|e| e.to_string())?;
     let mappings: Vec<_> = font
         .charmap()
@@ -162,7 +210,7 @@ pub fn embed_mapping(
     family: &str,
     mappings: &[(String, skrifa::GlyphId)],
 ) -> Result<String, String> {
-    validate(bytes)?;
+    validate_program(bytes, MAX_INSTALLED_BYTES)?;
     if mappings.len() > 65_534 || mappings.iter().any(|(s, _)| s.len() > 4096) {
         return Err("shaped font mapping exceeds its budget".into());
     }
@@ -346,6 +394,91 @@ mod tests {
         let os2 = table(&bytes, b"OS/2");
         bytes[os2 + 8..os2 + 10].copy_from_slice(&fs_type.to_be_bytes());
         bytes
+    }
+
+    /// `faces` as one TrueType collection: a `ttcf` header, then each face's table directory and
+    /// tables, with every table offset made relative to the start of the collection.
+    fn collection_of(faces: &[&[u8]]) -> Vec<u8> {
+        let header = 12 + 4 * faces.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+        out.extend_from_slice(&u32::try_from(faces.len()).unwrap().to_be_bytes());
+        let mut at = header;
+        for face in faces {
+            out.extend_from_slice(&u32::try_from(at).unwrap().to_be_bytes());
+            at += face.len();
+        }
+        let mut base = header;
+        for face in faces {
+            let mut face = face.to_vec();
+            let count = usize::from(u16::from_be_bytes([face[4], face[5]]));
+            for r in (0..count).map(|i| 12 + 16 * i) {
+                let offset = u32::from_be_bytes(face[r + 8..r + 12].try_into().unwrap()) + u32::try_from(base).unwrap();
+                face[r + 8..r + 12].copy_from_slice(&offset.to_be_bytes());
+            }
+            base += face.len();
+            out.extend_from_slice(&face);
+        }
+        out
+    }
+
+    /// The bundled Inter with every licence declaration in its name table blanked out.
+    fn inter_without_licence() -> Vec<u8> {
+        let mut bytes = include_bytes!("../../../assets/fonts/Inter-Regular.ttf").to_vec();
+        let wide: Vec<u8> = "Open Font".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for needle in [wide.as_slice(), b"Open Font".as_slice()] {
+            while let Some(at) = bytes.windows(needle.len()).position(|w| w == needle) {
+                bytes[at..at + needle.len()].fill(b'x');
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_collection_face_is_extracted_as_a_standalone_font() {
+        let inter = include_bytes!("../../../assets/fonts/Inter-Regular.ttf").as_slice();
+        // A second face that differs from the first in one table.
+        let other = inter_with_fs_type(0x0000);
+        let second = other.as_slice();
+        let ttc = collection_of(&[inter, second]);
+        assert!(FontRef::new(&ttc).is_err(), "a collection is not a standalone font");
+        assert!(validate(&ttc).is_err());
+        for (index, source) in [(0, inter), (1, second)] {
+            let face = collection_face(&ttc, index).unwrap();
+            assert!(validate(&face).is_ok(), "face {index}");
+            assert_eq!(names(&face).unwrap(), names(source).unwrap(), "face {index}");
+            let (a, b) = (FontRef::new(&face).unwrap(), FontRef::new(source).unwrap());
+            assert_eq!(a.table_directory.table_records().len(), b.table_directory.table_records().len());
+            for record in b.table_directory.table_records() {
+                assert_eq!(a.table_data(record.tag()).unwrap().as_bytes(), b.table_data(record.tag()).unwrap().as_bytes(), "{}", record.tag());
+            }
+        }
+        assert!(collection_face(&ttc, 2).is_err(), "out of range");
+        assert_eq!(collection_face(inter, 0).unwrap(), inter, "a standalone font is its own face 0");
+        assert!(collection_face(inter, 1).is_err());
+        assert!(collection_face(b"ttcf\0\x01\0\0\xff\xff\xff\xff", 0).is_err(), "a truncated header");
+        let mut lying = ttc.clone();
+        lying[12..16].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(collection_face(&lying, 0).is_err(), "a face offset past the end");
+    }
+
+    #[test]
+    fn installed_fonts_bypass_the_document_asset_policy_but_not_the_program_checks() {
+        let unlicensed = inter_without_licence();
+        assert!(validate_document_input(&unlicensed).is_err(), "no licence declaration");
+        assert!(validate_installed(&unlicensed).is_ok(), "the user's own installed font");
+        let mut large = include_bytes!("../../../assets/fonts/Inter-Regular.ttf").to_vec();
+        large.resize(17 << 20, 0);
+        assert!(validate(&large).is_err(), "document input stays within 16 MiB");
+        assert!(validate_installed(&large).is_ok(), "an installed CJK face may be larger");
+        let mut doc = Document::new_empty();
+        let mut fonts = Dict::new();
+        assert!(embed(&mut doc, &mut fonts, &large, "Inter").is_ok(), "embedding is bounded by the installed limit");
+        large.resize(MAX_INSTALLED_BYTES + 1, 0);
+        assert!(validate_installed(&large).is_err());
+        assert!(validate_installed(&inter_with_fs_type(0x0002)).is_err(), "embedding permissions still apply");
+        assert!(validate_installed(b"not a font").is_err());
     }
 
     #[test]

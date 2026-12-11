@@ -23,7 +23,15 @@ pub struct LineEdit {
 
 /// Replace the text of line `line` (an index into [`text_lines`]) on `page` with `text`.
 pub fn replace_line(doc: &mut Document, page: usize, line: usize, text: &str) -> Result<LineEdit, EditError> {
-    let edit = replace_line_with_limit(doc, page, line, text, MAX_TYPE3_GLYPHS)?;
+    replace_line_in(doc, page, line, text, None)
+}
+
+/// [`replace_line`], drawing the whole line in the page font `resource` when one is given (a full
+/// face loaded by [`super::register_text_font`] or [`super::register_installed_font`]). Only that
+/// line changes: its paragraph is not reflowed. Refused, leaving the page as it was, when the
+/// page has no such font or the font cannot show every character.
+pub fn replace_line_in(doc: &mut Document, page: usize, line: usize, text: &str, resource: Option<&str>) -> Result<LineEdit, EditError> {
+    let edit = replace_line_with_limit(doc, page, line, text, MAX_TYPE3_GLYPHS, resource)?;
     drop_unused_fallback_fonts(doc, page);
     Ok(edit)
 }
@@ -45,7 +53,14 @@ fn refuse_clipping_text(lines: &[TextLine], dropped: &std::collections::HashSet<
 }
 
 /// [`replace_line`] with the most unique characters one generated font may hold (tests lower it).
-pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usize, text: &str, max_glyphs: usize) -> Result<LineEdit, EditError> {
+pub(crate) fn replace_line_with_limit(
+    doc: &mut Document,
+    page: usize,
+    line: usize,
+    text: &str,
+    max_glyphs: usize,
+    resource: Option<&str>,
+) -> Result<LineEdit, EditError> {
     let text = text.replace(row_break, " ");
     let lines = text_lines(doc, page)?;
     let target = lines.get(line).cloned().ok_or_else(|| EditError::Invalid(format!("page {} has no line {}", page + 1, line + 1)))?;
@@ -74,101 +89,124 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
     let mut replacement: Vec<Op> = Vec::new();
     // ' and " also move to the next line (and " sets the spacing); keep that.
     replacement.extend(ops.get(first).map(show_side_effects).unwrap_or_default());
-    match reused {
-        Some(metrics) => replacement.extend(source_show(
-            metrics,
+    if let Some(name) = resource {
+        let chosen = fonts_res
+            .get(name.as_bytes())
+            .and_then(|f| doc.resolve(f).as_dict().cloned())
+            .map(|d| Metrics::from_dict(doc, &d))
+            .ok_or_else(|| EditError::Invalid(format!("page {} has no font resource {name}", page + 1)))?;
+        let shown = crate::bidi::to_visual(&text);
+        if !source_encodes(&chosen, &shown) {
+            return Err(EditError::Invalid(format!("\"{text}\" has characters the font {name} cannot show")));
+        }
+        let size = font_size_before(&ops, first).unwrap_or(target.size);
+        replacement.push(Op::new("Tf", vec![Object::name(name), pdfcraft_content::num(size)]));
+        replacement.extend(source_show(
+            &chosen,
             &shown,
-            target.origin.state.font.as_ref().map_or(target.size, |(_, size)| *size),
-            source_space(doc, &fonts_res, metrics),
+            size,
+            source_space(doc, &fonts_res, &chosen),
             target.origin.state.char_spacing,
             target.origin.state.word_spacing,
-        )?),
-        None => {
-            let fallback_shown = crate::bidi::to_visual(&text);
-            if needs_type3(&text) {
-                let fallback = type3_font(doc, &mut fonts_res, &text, source_family(&target.base_font), target.bold, max_glyphs)?;
-                let runs = type3_encode(&fallback, &fallback_shown)
-                    .ok_or_else(|| EditError::Invalid(format!("\"{text}\" can't be shown by the {} fallback", fallback.family)))?;
-                let size = font_size_before(&ops, first).unwrap_or(target.size);
-                let spacing = target.origin.state.char_spacing;
-                for run in runs {
-                    replacement.push(Op::new("Tf", vec![Object::name(&run.name), pdfcraft_content::num(size)]));
-                    if let Some(tc) = run.spacing {
-                        // A variation selector's empty glyph: shown at spacing zero, then the
-                        // line's own spacing back, so it adds no advance.
-                        replacement.push(Op::new("Tc", vec![pdfcraft_content::num(tc)]));
-                        replacement.push(Op::new("Tj", vec![Object::String(PdfString::literal(run.bytes))]));
-                        replacement.push(Op::new("Tc", vec![pdfcraft_content::num(spacing)]));
-                    } else {
-                        replacement.push(Op::new("Tj", vec![Object::String(PdfString::literal(run.bytes))]));
-                    }
-                }
-                replacement.push(Op::new("Tf", vec![Object::name(&target.font), pdfcraft_content::num(size)]));
-                substituted = Some(format!("{} Type3", fallback.family));
-            } else {
-                // The words the line's font can show keep it; only the others are set in the
-                // substitute (#2378): a subset without `V` or `ü` no longer turns the whole line
-                // into Helvetica. Reordered text (right to left, Indic) keeps one run as before.
-                let mixed = font
-                    .as_ref()
-                    .filter(|_| !visual_indic && fallback_shown == text)
-                    .map(|m| source_runs(m, &text))
-                    .filter(|runs| runs.iter().any(|(own, _)| *own));
-                // What the substitute has to show: only the runs the line's font can't.
-                let for_substitute: String = match &mixed {
-                    Some(runs) => runs.iter().filter(|(own, _)| !*own).map(|(_, run)| run.as_str()).collect(),
-                    None => fallback_shown.clone(),
-                };
-                let win = pdfcraft_fonts::win_ansi(&fallback_shown);
-                // WinAnsi turns what it can't show into '?'; refuse rather than print the wrong thing.
-                let checked = pdfcraft_fonts::win_ansi(&for_substitute);
-                let back: String = checked.iter().map(|b| char::from_u32(u32::from(*b)).unwrap_or('?')).collect();
-                if for_substitute.chars().zip(back.chars()).any(|(a, b)| b == '?' && a != '?') {
-                    return Err(EditError::Invalid(format!("\"{text}\" has characters neither {} nor Helvetica can show", target.base_font)));
-                }
-                // The size in text space: the current Tf's size.
-                let size = font_size_before(&ops, first).unwrap_or(target.size);
-                let family = source_family(&target.base_font);
-                let base = family.base_font(target.bold, target.italic);
-                let substitute_name = format!("PCEd{}", base.replace('-', ""));
-                match mixed {
-                    Some(runs) => {
-                        let space = font.as_ref().map_or(0.33, |m| source_space(doc, &fonts_res, m));
-                        // Marked as one line, so it reads back as one (see `continues_font`).
-                        replacement.push(Op::new("BMC", vec![Object::name("PCEdLine")]));
-                        for (own, run) in runs {
-                            if own {
-                                replacement.push(Op::new("Tf", vec![Object::name(&target.font), pdfcraft_content::num(size)]));
-                                if let Some(m) = font.as_ref() {
-                                    replacement.extend(source_show(
-                                        m,
-                                        &run,
-                                        target.origin.state.font.as_ref().map_or(target.size, |(_, size)| *size),
-                                        space,
-                                        target.origin.state.char_spacing,
-                                        target.origin.state.word_spacing,
-                                    )?);
-                                }
-                            } else {
-                                replacement.push(Op::new("Tf", vec![Object::name(&substitute_name), pdfcraft_content::num(size)]));
-                                replacement.push(Op::new("Tj", vec![Object::String(PdfString::literal(pdfcraft_fonts::win_ansi(&run)))]));
-                            }
+        )?);
+        replacement.push(Op::new("Tf", vec![Object::name(&target.font), pdfcraft_content::num(size)]));
+    } else {
+        match reused {
+            Some(metrics) => replacement.extend(source_show(
+                metrics,
+                &shown,
+                target.origin.state.font.as_ref().map_or(target.size, |(_, size)| *size),
+                source_space(doc, &fonts_res, metrics),
+                target.origin.state.char_spacing,
+                target.origin.state.word_spacing,
+            )?),
+            None => {
+                let fallback_shown = crate::bidi::to_visual(&text);
+                if needs_type3(&text) {
+                    let fallback = type3_font(doc, &mut fonts_res, &text, source_family(&target.base_font), target.bold, max_glyphs)?;
+                    let runs = type3_encode(&fallback, &fallback_shown)
+                        .ok_or_else(|| EditError::Invalid(format!("\"{text}\" can't be shown by the {} fallback", fallback.family)))?;
+                    let size = font_size_before(&ops, first).unwrap_or(target.size);
+                    let spacing = target.origin.state.char_spacing;
+                    for run in runs {
+                        replacement.push(Op::new("Tf", vec![Object::name(&run.name), pdfcraft_content::num(size)]));
+                        if let Some(tc) = run.spacing {
+                            // A variation selector's empty glyph: shown at spacing zero, then the
+                            // line's own spacing back, so it adds no advance.
+                            replacement.push(Op::new("Tc", vec![pdfcraft_content::num(tc)]));
+                            replacement.push(Op::new("Tj", vec![Object::String(PdfString::literal(run.bytes))]));
+                            replacement.push(Op::new("Tc", vec![pdfcraft_content::num(spacing)]));
+                        } else {
+                            replacement.push(Op::new("Tj", vec![Object::String(PdfString::literal(run.bytes))]));
                         }
-                        replacement.push(Op::new("EMC", Vec::new()));
                     }
-                    None => {
-                        replacement.push(Op::new("Tf", vec![Object::name(&substitute_name), pdfcraft_content::num(size)]));
-                        replacement.push(Op::new("Tj", vec![Object::String(PdfString::literal(win))]));
+                    replacement.push(Op::new("Tf", vec![Object::name(&target.font), pdfcraft_content::num(size)]));
+                    substituted = Some(format!("{} Type3", fallback.family));
+                } else {
+                    // The words the line's font can show keep it; only the others are set in the
+                    // substitute (#2378): a subset without `V` or `ü` no longer turns the whole line
+                    // into Helvetica. Reordered text (right to left, Indic) keeps one run as before.
+                    let mixed = font
+                        .as_ref()
+                        .filter(|_| !visual_indic && fallback_shown == text)
+                        .map(|m| source_runs(m, &text))
+                        .filter(|runs| runs.iter().any(|(own, _)| *own));
+                    // What the substitute has to show: only the runs the line's font can't.
+                    let for_substitute: String = match &mixed {
+                        Some(runs) => runs.iter().filter(|(own, _)| !*own).map(|(_, run)| run.as_str()).collect(),
+                        None => fallback_shown.clone(),
+                    };
+                    let win = pdfcraft_fonts::win_ansi(&fallback_shown);
+                    // WinAnsi turns what it can't show into '?'; refuse rather than print the wrong thing.
+                    let checked = pdfcraft_fonts::win_ansi(&for_substitute);
+                    let back: String = checked.iter().map(|b| char::from_u32(u32::from(*b)).unwrap_or('?')).collect();
+                    if for_substitute.chars().zip(back.chars()).any(|(a, b)| b == '?' && a != '?') {
+                        return Err(EditError::Invalid(format!("\"{text}\" has characters neither {} nor Helvetica can show", target.base_font)));
                     }
+                    // The size in text space: the current Tf's size.
+                    let size = font_size_before(&ops, first).unwrap_or(target.size);
+                    let family = source_family(&target.base_font);
+                    let base = family.base_font(target.bold, target.italic);
+                    let substitute_name = format!("PCEd{}", base.replace('-', ""));
+                    match mixed {
+                        Some(runs) => {
+                            let space = font.as_ref().map_or(0.33, |m| source_space(doc, &fonts_res, m));
+                            // Marked as one line, so it reads back as one (see `continues_font`).
+                            replacement.push(Op::new("BMC", vec![Object::name("PCEdLine")]));
+                            for (own, run) in runs {
+                                if own {
+                                    replacement.push(Op::new("Tf", vec![Object::name(&target.font), pdfcraft_content::num(size)]));
+                                    if let Some(m) = font.as_ref() {
+                                        replacement.extend(source_show(
+                                            m,
+                                            &run,
+                                            target.origin.state.font.as_ref().map_or(target.size, |(_, size)| *size),
+                                            space,
+                                            target.origin.state.char_spacing,
+                                            target.origin.state.word_spacing,
+                                        )?);
+                                    }
+                                } else {
+                                    replacement.push(Op::new("Tf", vec![Object::name(&substitute_name), pdfcraft_content::num(size)]));
+                                    replacement.push(Op::new("Tj", vec![Object::String(PdfString::literal(pdfcraft_fonts::win_ansi(&run)))]));
+                                }
+                            }
+                            replacement.push(Op::new("EMC", Vec::new()));
+                        }
+                        None => {
+                            replacement.push(Op::new("Tf", vec![Object::name(&substitute_name), pdfcraft_content::num(size)]));
+                            replacement.push(Op::new("Tj", vec![Object::String(PdfString::literal(win))]));
+                        }
+                    }
+                    replacement.push(Op::new("Tf", vec![Object::name(&target.font), pdfcraft_content::num(size)]));
+                    substituted = Some(base.to_string());
+                    let mut f = Dict::new();
+                    f.set(b"Type".to_vec(), Object::name("Font"));
+                    f.set(b"Subtype".to_vec(), Object::name("Type1"));
+                    f.set(b"BaseFont".to_vec(), Object::name(base));
+                    f.set(b"Encoding".to_vec(), Object::name("WinAnsiEncoding"));
+                    fonts_res.set(substitute_name.into_bytes(), Object::Dict(f));
                 }
-                replacement.push(Op::new("Tf", vec![Object::name(&target.font), pdfcraft_content::num(size)]));
-                substituted = Some(base.to_string());
-                let mut f = Dict::new();
-                f.set(b"Type".to_vec(), Object::name("Font"));
-                f.set(b"Subtype".to_vec(), Object::name("Type1"));
-                f.set(b"BaseFont".to_vec(), Object::name(base));
-                f.set(b"Encoding".to_vec(), Object::name("WinAnsiEncoding"));
-                fonts_res.set(substitute_name.into_bytes(), Object::Dict(f));
             }
         }
     }

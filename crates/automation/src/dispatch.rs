@@ -571,15 +571,23 @@ impl Automation {
             "text_font_import" => {
                 let page = self.page(&a)?;
                 let path = self.resolve(a.str("path")?, false)?;
+                let installed = a.opt_bool("installed")?.unwrap_or(false);
+                let face = a.opt_int("face")?.unwrap_or(0);
+                let face = u32::try_from(face).map_err(|_| ToolError::InvalidArgs("face must be a face index from 0".into()))?;
+                // An installed collection holds every face; one is taken out of it below.
+                let limit = if installed { 96 << 20 } else { 16 << 20 };
                 let file = std::fs::File::open(&path).map_err(failed)?;
                 use std::io::Read;
                 let mut bytes = Vec::new();
-                file.take((16 << 20) + 1).read_to_end(&mut bytes).map_err(failed)?;
-                if bytes.len() > 16 << 20 {
-                    return Err(ToolError::InvalidArgs("font input exceeds 16 MiB".into()));
+                file.take(limit + 1).read_to_end(&mut bytes).map_err(failed)?;
+                if bytes.len() as u64 > limit {
+                    return Err(ToolError::InvalidArgs(format!("font input exceeds {} MiB", limit >> 20)));
                 }
+                let bytes = pdfcraft_fonts::embedding::collection_face(&bytes, face).map_err(ToolError::InvalidArgs)?;
                 let before: Vec<_> = self.doc(&a)?.text_editor_fonts(page).into_iter().map(|f| f.resource).collect();
-                let mut out = self.apply(&a, Edit::RegisterTextFont { page, bytes: Arc::new(bytes) })?;
+                let bytes = Arc::new(bytes);
+                let edit = if installed { Edit::RegisterInstalledFont { page, bytes } } else { Edit::RegisterTextFont { page, bytes } };
+                let mut out = self.apply(&a, edit)?;
                 let added = self
                     .doc(&a)?
                     .text_editor_fonts(page)
@@ -970,8 +978,9 @@ impl Automation {
             return Err(ToolError::InvalidArgs(format!("line {line} is out of range: page {} has {n} lines", page + 1)));
         }
         let text = a.str("text")?.to_owned();
+        let font_resource = a.opt_str("font_resource")?.map(str::to_owned);
         let wanted: String = text.split_whitespace().collect();
-        let mut out = self.apply(a, Edit::EditTextLine { page, line: line as usize - 1, text })?;
+        let mut out = self.apply(a, Edit::EditTextLine { page, line: line as usize - 1, text, font_resource })?;
         let doc = self.doc(a)?;
         let after = doc.text_lines(page);
         // The edited line is looked for in this order, and only a line that shows the requested

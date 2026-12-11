@@ -11919,3 +11919,31 @@ fn a_to_unicode_cmap_reads_its_mappings_past_a_token_it_cannot_parse() {
     let unclosed = format!("{body}{}{}", "(".repeat(4096), "x".repeat(1 << 16));
     assert!(CMap::parse(unclosed.as_bytes(), |_| None).is_some_and(|c| c.lookup_bf_string(0x48).is_some()));
 }
+
+/// A registered installed Korean face draws non-embedded Adobe-Korea1 fonts and fonts with Korean
+/// family names; other collections and Latin names keep their own chain, and nothing is drawn
+/// with it when nothing is registered.
+#[test]
+fn a_registered_korean_face_draws_non_embedded_korean_fonts() {
+    use hayro::hayro_interpret::font::FallbackFontQuery;
+    use hayro::hayro_interpret::hayro_cmap::CharacterCollection;
+    use pdfcraft_fonts::fallback::{InstalledFace, InstalledFaces};
+    let bytes = Arc::new(pdfcraft_fonts::INTER_REGULAR.to_vec());
+    let installed = InstalledFaces { korean: Some(InstalledFace { name: "Test".into(), bytes: Arc::clone(&bytes), index: 3 }) };
+    let query = |name: &str, family: Option<CidFamily>| {
+        FontQuery::Fallback(FallbackFontQuery {
+            post_script_name: Some(name.into()),
+            character_collection: family.map(|family| CharacterCollection { family, supplement: 0 }),
+            ..FallbackFontQuery::default()
+        })
+    };
+    for q in [query("HYGoThic-Medium", Some(CidFamily::AdobeKorea1)), query("Batang", None), query("HCRDotum", Some(CidFamily::AdobeIdentity))] {
+        let (data, index) = super::installed_fallback(&q, &installed).expect("the registered face");
+        assert_eq!(((*data).as_ref().as_ptr(), index), (bytes.as_ptr(), 3));
+        assert!(super::installed_fallback(&q, &InstalledFaces::default()).is_none());
+    }
+    for q in [query("Batang", Some(CidFamily::AdobeJapan1)), query("MSung-Light", Some(CidFamily::AdobeCNS1)), query("Helvetica", None)] {
+        assert!(super::installed_fallback(&q, &installed).is_none());
+    }
+    assert!(super::installed_fallback(&FontQuery::Standard(craft_pdf::interpret::font::StandardFont::Helvetica), &installed).is_none());
+}

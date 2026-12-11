@@ -10,6 +10,8 @@ workspace = true
 
 [dependencies]
 pdfcraft-engine = { workspace = true }
+# Takes one face out of an installed font collection for text_font_import.
+pdfcraft-fonts = { workspace = true }
 # The framework, through its facade: `craft::atomic` for crash-safe writes.
 craft = { workspace = true, features = ["atomic"] }
 pdfcraft-cos = { workspace = true }
@@ -38,7 +40,6 @@ craft-image-codecs = { workspace = true }
 # Word exports read back as Word reads them.
 craft-docx = { workspace = true }
 craft-wordmodel = { workspace = true }
-pdfcraft-fonts = { workspace = true }
 flate2.workspace = true
 pdfcraft-model = { workspace = true }
 pdfcraft-xfa = { workspace = true }

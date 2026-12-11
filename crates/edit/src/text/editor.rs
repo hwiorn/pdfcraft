@@ -86,6 +86,21 @@ pub fn text_editor_fonts(doc: &Document, page: usize) -> Result<Vec<TextEditorFo
 /// the new resource can complete matching source subsets or be chosen in a text style.
 pub fn register_text_font(doc: &mut Document, page: usize, bytes: &[u8]) -> Result<String, EditError> {
     pdfcraft_fonts::embedding::validate_document_input(bytes).map_err(EditError::Invalid)?;
+    embed_page_font(doc, page, bytes)
+}
+
+/// [`register_text_font`] for a face the user picked from the fonts installed on their machine:
+/// the document-input asset policy does not apply (see
+/// [`pdfcraft_fonts::embedding::validate_installed`]); the program checks and embedding
+/// permissions do. Take one face out of a collection first with
+/// [`pdfcraft_fonts::embedding::collection_face`].
+pub fn register_installed_font(doc: &mut Document, page: usize, bytes: &[u8]) -> Result<String, EditError> {
+    pdfcraft_fonts::embedding::validate_installed(bytes).map_err(EditError::Invalid)?;
+    embed_page_font(doc, page, bytes)
+}
+
+/// Embed a validated full face into page `page`'s font resources.
+fn embed_page_font(doc: &mut Document, page: usize, bytes: &[u8]) -> Result<String, EditError> {
     let (_, postscript) = pdfcraft_fonts::embedding::names(bytes).map_err(EditError::Invalid)?;
     let p = page_dict(doc, page)?;
     let mut resources = p.dict.get(b"Resources").and_then(|o| doc.dict(o)).unwrap_or_default();

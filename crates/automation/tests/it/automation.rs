@@ -1062,6 +1062,47 @@ fn explicit_font_and_disjoint_ranges_save_reopen_through_tools() {
 }
 
 #[test]
+fn an_installed_collection_face_edits_one_line_through_tools() {
+    let dir = workdir("installed-font");
+    let inter = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf").to_vec();
+    // Inter with its licence declarations blanked, inside a two-face collection.
+    let mut unlicensed = inter.clone();
+    let wide: Vec<u8> = "Open Font".encode_utf16().flat_map(u16::to_be_bytes).collect();
+    for needle in [wide.as_slice(), b"Open Font".as_slice()] {
+        while let Some(at) = unlicensed.windows(needle.len()).position(|w| w == needle) {
+            unlicensed[at..at + needle.len()].fill(b'x');
+        }
+    }
+    let mut ttc = b"ttcf\0\x01\0\0\0\0\0\x02".to_vec();
+    let first = 20;
+    ttc.extend_from_slice(&(first as u32).to_be_bytes());
+    ttc.extend_from_slice(&((first + inter.len()) as u32).to_be_bytes());
+    for (base, face) in [(first, &inter), (first + inter.len(), &unlicensed)] {
+        let mut face = face.clone();
+        let count = usize::from(u16::from_be_bytes([face[4], face[5]]));
+        for r in (0..count).map(|i| 12 + 16 * i) {
+            let offset = u32::from_be_bytes(face[r + 8..r + 12].try_into().unwrap()) + base as u32;
+            face[r + 8..r + 12].copy_from_slice(&offset.to_be_bytes());
+        }
+        ttc.extend_from_slice(&face);
+    }
+    std::fs::write(dir.join("installed.ttc"), &ttc).unwrap();
+    let mut a = auto(&dir);
+    let id = ok(&mut a, "doc_open", json!({"path":"a.pdf"}))["doc"].as_u64().unwrap();
+    assert!(a.call("text_font_import", &json!({"doc":id,"page":1,"path":"installed.ttc"})).is_err(), "a collection is not document input");
+    assert!(a.call("text_font_import", &json!({"doc":id,"page":1,"path":"installed.ttc","face":1})).is_err(), "no licence declaration");
+    assert!(a.call("text_font_import", &json!({"doc":id,"page":1,"path":"installed.ttc","face":2,"installed":true})).is_err(), "no face 2");
+    let font = ok(&mut a, "text_font_import", json!({"doc":id,"page":1,"path":"installed.ttc","face":1,"installed":true}));
+    let resource = font["resource"].as_str().unwrap().to_owned();
+    let edited = ok(&mut a, "text_edit", json!({"doc":id,"page":1,"line":1,"text":"Pàge ŋ","font_resource":resource}));
+    assert_eq!(edited["line"]["text"], "Pàge ŋ", "{edited}");
+    let lines = ok(&mut a, "text_lines", json!({"doc":id,"page":1}));
+    assert_eq!(lines["lines"][0]["font"], resource.as_str(), "{lines}");
+    assert!(a.call("text_edit", &json!({"doc":id,"page":1,"line":1,"text":"x","font_resource":"Missing"})).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn added_arabic_text_keeps_copy_search_and_editor_order_after_retyping_and_reopen() {
     if pdfcraft_fonts::document_arabic_font().is_none() {
         eprintln!("set CRAFT_FONTS_DIR to exercise added Arabic text");

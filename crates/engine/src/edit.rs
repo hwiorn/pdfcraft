@@ -525,6 +525,9 @@ pub enum Edit {
         page: usize,
         line: usize,
         text: String,
+        /// Draw the whole line in this page font resource (a full face from `RegisterTextFont`
+        /// or `RegisterInstalledFont`) instead of its own font; the paragraph is not reflowed.
+        font_resource: Option<String>,
     },
     /// Edit a PDF ▸ an existing image on `page` (index from `Document::page_images`).
     EditPageImage {
@@ -560,6 +563,13 @@ pub enum Edit {
     },
     /// An explicit open-licensed full font program, completing subsets or selected by a user.
     RegisterTextFont {
+        page: usize,
+        bytes: Arc<Vec<u8>>,
+    },
+    /// A face the user picked from the fonts installed on their machine (one face of a
+    /// collection already taken out): the program is checked, the document-input asset policy
+    /// is not applied (`pdfcraft_fonts::embedding::validate_installed`).
+    RegisterInstalledFont {
         page: usize,
         bytes: Arc<Vec<u8>>,
     },
