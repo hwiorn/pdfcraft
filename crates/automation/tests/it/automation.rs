@@ -1089,7 +1089,10 @@ fn an_installed_collection_face_edits_one_line_through_tools() {
     std::fs::write(dir.join("installed.ttc"), &ttc).unwrap();
     let mut a = auto(&dir);
     let id = ok(&mut a, "doc_open", json!({"path":"a.pdf"}))["doc"].as_u64().unwrap();
-    assert!(a.call("text_font_import", &json!({"doc":id,"page":1,"path":"installed.ttc"})).is_err(), "a collection is not document input");
+    assert!(
+        ok(&mut a, "text_font_import", json!({"doc":id,"page":1,"path":"installed.ttc"}))["resource"].is_string(),
+        "face 0 is licensed document input"
+    );
     assert!(a.call("text_font_import", &json!({"doc":id,"page":1,"path":"installed.ttc","face":1})).is_err(), "no licence declaration");
     assert!(a.call("text_font_import", &json!({"doc":id,"page":1,"path":"installed.ttc","face":2,"installed":true})).is_err(), "no face 2");
     let font = ok(&mut a, "text_font_import", json!({"doc":id,"page":1,"path":"installed.ttc","face":1,"installed":true}));
@@ -1097,7 +1100,7 @@ fn an_installed_collection_face_edits_one_line_through_tools() {
     let edited = ok(&mut a, "text_edit", json!({"doc":id,"page":1,"line":1,"text":"Pàge ŋ","font_resource":resource}));
     assert_eq!(edited["line"]["text"], "Pàge ŋ", "{edited}");
     let lines = ok(&mut a, "text_lines", json!({"doc":id,"page":1}));
-    assert_eq!(lines["lines"][0]["font"], resource.as_str(), "{lines}");
+    assert_eq!((&lines["lines"][0]["font"], &lines["lines"][0]["text"]), (&json!("Inter-Regular"), &json!("Pàge ŋ")), "{lines}");
     assert!(a.call("text_edit", &json!({"doc":id,"page":1,"line":1,"text":"x","font_resource":"Missing"})).is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
