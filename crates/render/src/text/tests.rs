@@ -1809,6 +1809,20 @@ fn ligature_characters_read_as_their_letters() {
     assert_eq!(ligature_letters(String::new()), "");
 }
 
+#[test]
+fn arabic_presentation_forms_read_as_their_letters() {
+    // The shaped forms a printing path writes for "القاهرة عاصمة" (here with the heh form).
+    assert_eq!(presentation_letters("اﻟﻘﺎﻫﺮة ﻋﺎﺻﻤﺔ".into()), "القاهرة عاصمة");
+    // Lam-alef is two letters, lam first; Allah's ligature is four.
+    assert_eq!(presentation_letters("\u{FEFB}\u{FDF2}".into()), "\u{0644}\u{0627}\u{0627}\u{0644}\u{0644}\u{0647}");
+    // A haraka drawn alone rides on the letter before it, not after a space.
+    assert_eq!(presentation_letters("ب\u{FE70}".into()), "ب\u{064B}");
+    // Other compatibility characters, and text with none, stay as they are.
+    for plain in ["", "القاهرة", "o\u{FB01}ce", "\u{FEFF}x", "\u{FB13}\u{FF21}\u{2460}é"] {
+        assert_eq!(presentation_letters(plain.into()), plain);
+    }
+}
+
 /// Lays out one-word lines, each `(text, x, y)`, 10 pt high: 14 pt apart is a line in a paragraph, 24 pt a
 /// paragraph gap.
 fn lines(at: &[(&str, f32, f32)]) -> String {

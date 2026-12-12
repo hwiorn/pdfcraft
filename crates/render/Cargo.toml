@@ -30,6 +30,9 @@ url = "2.5"
 # Tells combining marks (bidi class NSM: general categories Mn and Me) in extracted text; the
 # version pdfcraft-fonts already uses.
 unicode-bidi = "0.3"
+# Reads the Arabic presentation forms a printing path writes as their letters (compatibility
+# decomposition); already in the tree through pdfcraft-redact.
+unicode-normalization = "0.1"
 
 # lopdf (bootstrap) draws random bytes for encryption; on the web they come from the browser.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

@@ -1,3 +1,5 @@
+use unicode_normalization::UnicodeNormalization;
+
 use super::layout::{Flow, along_baseline, arrange_flow, compatible, continues, from_upright, to_upright, union, unrolled};
 use super::{
     Affine, BezPath, BlendMode, ClipPath, Context, Device, Glyph, GlyphDrawMode, HashMap, Image, InterpreterCache, InterpreterSettings,
@@ -430,6 +432,35 @@ pub(super) fn ligature_letters(text: String) -> String {
     out
 }
 
+/// `text` with each Arabic presentation form (U+FB50–U+FDFF, U+FE70–U+FEFE) written as the
+/// letters it stands for, its compatibility decomposition: `ﻋ` (initial ain) is `ع`, the lam-alef
+/// ligature `ﻻ` is `لا`. A printing path (macOS `cupsfilter`) writes the shaped glyph characters,
+/// which no typed word or query matches. A form that decomposes to a space and a mark (a haraka
+/// drawn alone) keeps no space when the text before it ends in a letter. Nothing else is
+/// normalised. The glyph keeps its one box. `pdfcraft-edit` reads its lines the same way
+/// (`bidi::presentation_letters`), so Edit text and find agree on a word.
+pub(super) fn presentation_letters(text: String) -> String {
+    let is_form = |c: char| matches!(u32::from(c), 0xFB50..=0xFDFF | 0xFE70..=0xFEFE);
+    if !text.chars().any(is_form) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if !is_form(c) {
+            out.push(c);
+            continue;
+        }
+        let mut letters = c.nfkc();
+        let mut first = letters.next();
+        if first == Some(' ') && out.chars().next_back().is_some_and(|prev| !prev.is_whitespace()) {
+            first = letters.next();
+        }
+        out.extend(first);
+        out.extend(letters);
+    }
+    out
+}
+
 /// Whether `PDFCRAFT_TEXT_DEBUG` is set. `draw_glyph` runs once per glyph and `getenv` scans the
 /// whole environment under a lock, so read it once.
 fn text_debug() -> bool {
@@ -483,7 +514,7 @@ impl<'a> Device<'a> for TextDevice {
         if !replaced && text.chars().all(char::is_control) {
             return;
         }
-        let text = ligature_letters(text);
+        let text = presentation_letters(ligature_letters(text));
         // Glyph space → view space. Glyph space uses 1000 units per em for outline glyphs; the em
         // box spans descender (−200) to ascender (800), the advance gives the width.
         let t = transform * glyph_transform;

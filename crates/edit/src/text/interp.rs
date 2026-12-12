@@ -356,6 +356,10 @@ pub(super) struct Ts {
     pub(super) font: Option<(Vec<u8>, Rc<Metrics>)>,
     /// The Japanese or Hebrew fallback face the font subsets, when the font is one (see [`is_type3_fallback`]).
     pub(super) face: Option<String>,
+    /// The font is a Type 3 font a writer made (not one of the editor's generated fonts): its glyphs
+    /// are procedures, and the name it carries (`/FontName`) says little about which font the
+    /// glyphs came from.
+    pub(super) type3: bool,
     pub(super) size: f64,
     pub(super) char_spacing: f64,
     pub(super) word_spacing: f64,
@@ -474,6 +478,7 @@ pub(super) struct Shown {
     pub(super) font: Vec<u8>,
     pub(super) base_font: String,
     pub(super) face: Option<String>,
+    pub(super) type3: bool,
     pub(super) size: f64,
     pub(super) bold: bool,
     pub(super) italic: bool,
@@ -647,6 +652,7 @@ impl Carry {
             fill: Vec::new(),
             font: None,
             face: None,
+            type3: false,
             size: 0.0,
             char_spacing: 0.0,
             word_spacing: 0.0,
@@ -678,7 +684,7 @@ impl Carry {
 
 /// A font resource's metrics, fallback face and vertical advance (see [`Ts`]), read once per page.
 /// The advance is an error message when the font's writing mode can't be read.
-type CachedFont = (Rc<Metrics>, Option<String>, Result<Option<f64>, String>);
+type CachedFont = (Rc<Metrics>, Option<String>, bool, Result<Option<f64>, String>);
 
 #[cfg(test)]
 thread_local! {
@@ -977,6 +983,7 @@ fn show_text(op: &Op, i: usize, state: &mut TextRunState<'_>) -> Result<(), Edit
         font: name,
         base_font: m.base_font.clone(),
         face: ts.face.clone(),
+        type3: ts.type3,
         size: if size_user > 0.0 { size_user } else { ts.size },
         bold: m.bold,
         italic: m.italic,
@@ -1139,7 +1146,7 @@ pub(super) fn interpret(
             b"Tf" => {
                 ts.size = op.num(1).unwrap_or(ts.size);
                 if let Some(name) = op.name(0) {
-                    let (m, face, vertical) = cache.entry(name.to_vec()).or_insert_with(|| {
+                    let (m, face, type3, vertical) = cache.entry(name.to_vec()).or_insert_with(|| {
                         // Names that refer to one font object share what was built for it: a
                         // thousand aliases of one font are one set of metrics, not a thousand.
                         let font = fonts_res.get(name).and_then(Object::as_ref);
@@ -1151,8 +1158,11 @@ pub(super) fn interpret(
                         let dict = fonts_res.get(name).and_then(|f| doc.resolve(f).as_dict().cloned());
                         let metrics = dict.as_ref().map_or_else(Metrics::fallback, |d| Metrics::from_dict(doc, d));
                         let vertical = dict.as_ref().map_or(Ok(None), |d| vertical_advance(doc, d).map_err(|e| e.to_string()));
+                        // The fonts the editor generates are Type 3 too, but they are named and
+                        // continue a line by name or face (see [`same_font`]).
+                        let type3 = dict.as_ref().is_some_and(|d| d.name(b"Subtype") == Some(b"Type3") && !is_type3_fallback(d));
                         let face = dict.filter(is_type3_fallback).map(|_| metrics.base_font.clone());
-                        let built: CachedFont = (Rc::new(metrics), face, vertical);
+                        let built: CachedFont = (Rc::new(metrics), face, type3, vertical);
                         if let Some(r) = font {
                             by_font.insert(r, built.clone());
                         }
@@ -1160,6 +1170,7 @@ pub(super) fn interpret(
                     });
                     ts.font = Some((name.to_vec(), m.clone()));
                     ts.face = face.clone();
+                    ts.type3 = *type3;
                     // Which way the glyphs advance is unknown (§9.7.4.3): list the font's text as
                     // horizontal and record why, so editing its lines is refused (not the page).
                     match vertical {

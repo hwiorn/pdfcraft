@@ -526,7 +526,7 @@ fn text_lines_in(
                     l.scope == s.scope && l.paint == s.paint && l.containers == s.containers && l.logical_order == s.logical_order
                 })
                 && (bt == s.bt || lines.last().is_some_and(|l| compatible_word(l, &s)))
-                && (s.text.trim().is_empty() || lines.last().is_some_and(|l| continues_font(l, &s)))
+                && (s.text.trim().is_empty() || lines.last().is_some_and(|l| continues_font(l, &s, gap, pen.size)))
                 && (s.text.trim().is_empty()
                     || lines.last().is_some_and(|l| {
                         (s.size - l.size).abs() < 0.01
@@ -577,6 +577,7 @@ fn text_lines_in(
                 decodable: s.decodable,
                 visual_order: s.visual_order,
                 face: s.face.clone(),
+                type3: s.type3,
                 stream: si,
                 scope: s.scope,
                 paint: s.paint.clone(),
@@ -619,9 +620,23 @@ fn text_lines_in(
             l.runs.clear();
         }
     }
+    read_presentation_forms(&mut lines);
     // Lines of only spaces aren't editable text.
     lines.retain(|l| !l.text.trim().is_empty());
     Ok(lines)
+}
+
+/// A printing path shows Arabic as the shaped forms its font draws; a line reads, and is searched
+/// and replaced, by its letters ([`crate::bidi::presentation_letters`]), in the order it has.
+fn read_presentation_forms(lines: &mut [TextLine]) {
+    for l in lines {
+        let letters = crate::bidi::presentation_letters(&l.text);
+        if letters != l.text {
+            l.text = letters;
+            // The runs hold the shaped forms, which no longer read as the line does.
+            l.runs.clear();
+        }
+    }
 }
 
 /// Joining independent text objects is safe only when they use the same text and graphics
@@ -648,9 +663,10 @@ fn compatible_word(line: &TextLine, shown: &Shown) -> bool {
 fn add_shown(lines: &mut Vec<TextLine>, last: &mut Option<Pen>, s: Shown, stream: usize) {
     let joins = last.is_some_and(|pen| {
         let bt = pen.bt;
+        let (near, gap) = pen.continues(&s, if bt == s.bt { 3.0 } else { 1.5 });
         lines.last().is_some_and(|l| l.scope == s.scope && l.paint == s.paint && l.containers == s.containers && l.logical_order == s.logical_order)
             && (bt == s.bt || lines.last().is_some_and(|l| compatible_word(l, &s)))
-            && (s.text.trim().is_empty() || lines.last().is_some_and(|l| continues_font(l, &s)))
+            && (s.text.trim().is_empty() || lines.last().is_some_and(|l| continues_font(l, &s, gap, pen.size)))
             && (s.text.trim().is_empty()
                 || lines.last().is_some_and(|l| {
                     (s.size - l.size).abs() < 0.01
@@ -659,7 +675,7 @@ fn add_shown(lines: &mut Vec<TextLine>, last: &mut Option<Pen>, s: Shown, stream
                         && fill_color(&s.state.fill) == l.color
                         && same_paint(l, &s.state)
                 }))
-            && pen.continues(&s, if bt == s.bt { 3.0 } else { 1.5 }).0
+            && near
     });
     if joins && let Some(l) = lines.last_mut() {
         let gap = last.map_or(0.0, |pen| pen.continues(&s, 0.0).1);
@@ -697,6 +713,7 @@ fn add_shown(lines: &mut Vec<TextLine>, last: &mut Option<Pen>, s: Shown, stream
             decodable: s.decodable,
             visual_order: s.visual_order,
             face: s.face.clone(),
+            type3: s.type3,
             stream,
             scope: s.scope,
             paint: s.paint.clone(),
@@ -968,6 +985,7 @@ pub(super) fn reading_lines(doc: &Document, page: usize) -> Result<(Vec<TextLine
             l.runs.clear();
         }
     }
+    read_presentation_forms(&mut lines);
     lines.retain(|l| !l.text.trim().is_empty());
     Ok((lines, w.budget.truncated))
 }

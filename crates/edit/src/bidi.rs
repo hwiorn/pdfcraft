@@ -15,6 +15,7 @@
 //! display.
 
 use unicode_bidi::{BidiInfo, Level};
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
@@ -215,6 +216,40 @@ fn neutral_between_word_and_number(cl: &[Cluster], j: usize) -> bool {
     matches!((strong(j, -1), strong(j, 1)), (Some(Class::Ltr), Some(Class::Number)) | (Some(Class::Number), Some(Class::Ltr)))
 }
 
+/// The Arabic presentation forms (U+FB50–U+FDFF and U+FE70–U+FEFE), the shaped glyph characters
+/// a printing path writes into a line, which are no letters to type or search for.
+fn is_arabic_presentation(c: char) -> bool {
+    matches!(u32::from(c), 0xFB50..=0xFDFF | 0xFE70..=0xFEFE)
+}
+
+/// `text` with each Arabic presentation form written as the letters it stands for, its
+/// compatibility decomposition (`ﻋ` initial ain is `ع`, the lam-alef ligature `ﻻ` is `لا`), in the
+/// order it already had: a line in logical order stays in logical order. A shaped form says which
+/// glyph was drawn, not which letter it spells, so `اﻟﻘﺎھﺮة` from a printing path never matches the
+/// typed word. Nothing else is normalised: the ligatures and fullwidth forms outside those two
+/// blocks stay as they are. A form that decomposes to a space and a mark (a haraka drawn alone)
+/// gives up its space after a letter, where the mark rides on that letter.
+pub(crate) fn presentation_letters(text: &str) -> String {
+    if !text.chars().any(is_arabic_presentation) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if !is_arabic_presentation(c) {
+            out.push(c);
+            continue;
+        }
+        let mut letters = c.nfkc();
+        let mut first = letters.next();
+        if first == Some(' ') && out.chars().next_back().is_some_and(|prev| !prev.is_whitespace()) {
+            first = letters.next();
+        }
+        out.extend(first);
+        out.extend(letters);
+    }
+    out
+}
+
 /// A line read from a content stream (drawn left to right), in logical order.
 pub fn to_logical(visual: &str) -> String {
     if !visual.chars().any(is_rtl) {
@@ -281,6 +316,27 @@ mod tests {
     /// What a producer writes into the content stream for `logical`.
     fn drawn(logical: &str) -> String {
         to_visual(logical)
+    }
+
+    #[test]
+    fn arabic_presentation_forms_read_as_their_letters_in_the_same_order() {
+        // The shaped forms a printing path writes for "القاهرة عاصمة مصر".
+        assert_eq!(presentation_letters("اﻟﻘﺎﻫﺮة ﻋﺎﺻﻤﺔ ﻣﺼﺮ"), "القاهرة عاصمة مصر");
+        // The lam-alef ligature is two letters, lam first.
+        assert_eq!(presentation_letters("\u{FEFB}"), "\u{0644}\u{0627}");
+        assert_eq!(presentation_letters("\u{FDF2}"), "\u{0627}\u{0644}\u{0644}\u{0647}");
+        // Text that has none, and the characters around the two blocks, are returned as they are.
+        for plain in ["", "القاهرة", "abc 123", "o\u{FB01}ce", "\u{FEFF}x", "\u{FF21}\u{FB1D}\u{FB4F}"] {
+            assert_eq!(presentation_letters(plain), plain);
+        }
+    }
+
+    #[test]
+    fn an_isolated_haraka_rides_on_the_letter_before_it() {
+        // U+FE70 is a space and a fathatan: after a letter the space would split the word.
+        assert_eq!(presentation_letters("ب\u{FE70}"), "ب\u{064B}");
+        assert_eq!(presentation_letters("\u{FE70}"), " \u{064B}");
+        assert_eq!(presentation_letters("ب \u{FE70}"), "ب  \u{064B}");
     }
 
     #[test]

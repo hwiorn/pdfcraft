@@ -3994,6 +3994,50 @@ fn different_fonts_start_a_new_line() {
     assert_eq!(text::text_lines(&doc, 0).unwrap().len(), 2);
 }
 
+/// A page with Helvetica (`/F1`) and a Type 3 font (`/T3`, glyph `a` 500 wide) that names itself
+/// `Fallback`, as Chrome's Type 3 fonts for system fonts it can't embed do.
+fn type3_page(content: &str) -> Document {
+    build(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /T3 6 0 R >> >> >>",
+        &stream("", content),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        "<< /Type /Font /Subtype /Type3 /FontMatrix [0.001 0 0 0.001 0 0] /FontBBox [0 0 500 700] /FirstChar 97 /LastChar 97 /Widths [500] /Encoding << /Differences [97 /a] >> /CharProcs << /a 7 0 R >> /FontDescriptor << /Type /FontDescriptor /FontName /AAAAAA+Fallback /Flags 32 >> >>",
+        &stream("", "500 0 0 0 500 700 d1 0 0 500 700 re f"),
+    ])
+}
+
+/// A writer that draws the letters a system font lacks through another font changes font in the
+/// middle of a word, with the glyphs touching: that is one line, in the font of its first run.
+/// Chrome's accented Greek and Vietnamese are drawn like this, in Type 3 and Type 0 fonts that
+/// name themselves differently.
+#[test]
+fn a_type3_font_change_where_the_glyphs_touch_stays_one_line() {
+    let doc = type3_page("BT /F1 12 Tf 72 700 Td (He) Tj /T3 12 Tf (aa) Tj /F1 12 Tf (o) Tj ET");
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Heaao"]);
+    assert_eq!(lines[0].base_font, "Helvetica");
+    assert_eq!(lines[0].runs().map(|(text, _, _)| text).collect::<Vec<_>>(), ["He", "aa", "o"]);
+}
+
+/// The same fonts a column apart are two lines: only runs that touch change font mid-line.
+#[test]
+fn a_type3_font_a_column_away_is_its_own_line() {
+    let doc = type3_page("BT /F1 12 Tf 72 700 Td (He) Tj ET BT /T3 12 Tf 300 700 Td (aa) Tj ET");
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["He", "aa"]);
+}
+
+/// Replacing a line that changes font mid-word replaces all of it.
+#[test]
+fn a_line_that_changes_to_a_type3_font_mid_word_is_replaced_whole() {
+    let mut doc = type3_page("BT /F1 12 Tf 72 700 Td (He) Tj /T3 12 Tf (aa) Tj /F1 12 Tf (o) Tj ET");
+    text::replace_line(&mut doc, 0, 0, "Hello").unwrap();
+    let lines = text::text_lines(&reopen(&doc), 0).unwrap();
+    assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Hello"]);
+}
+
 /// A font without `/BaseFont` has no name to compare. Its lines still group by resource, as they
 /// did before subset joining: an empty name must not split one paragraph into two blocks.
 #[test]

@@ -149,11 +149,25 @@ fn fonts_shown(doc: &Document, page: &Dict, resources: &Dict) -> Option<std::col
     Some(shown)
 }
 
-/// Whether run `s` may continue `line` font-wise: the same font, or both inside the `/PCEdLine`
+/// How far past the end of a line (in sizes) a run in another font still continues it, when one
+/// of the two fonts is a Type 3 font: only glyphs that touch it, which is where a writer's glyph
+/// fallback changes font.
+const FONT_CHANGE_REACH: f64 = 0.15;
+
+/// Whether run `s`, starting `gap` past the end of `line` (in user space, `size` the size it was
+/// drawn at), may continue `line` font-wise: the same font, or both inside the `/PCEdLine`
 /// sequence of a replacement that set the words its font can't show in a substitute (#2378),
-/// which reads back as the one line it replaced, so the next edit replaces all of it.
-pub(super) fn continues_font(line: &TextLine, s: &Shown) -> bool {
-    same_font(line, &s.font, &s.base_font, s.face.as_deref()) || (s.edited.is_some() && line.edited == s.edited)
+/// which reads back as the one line it replaced, so the next edit replaces all of it, or a font
+/// change where the glyphs touch and one of the two fonts is a Type 3 font. A writer that cannot
+/// embed a system font draws its glyphs as Type 3 procedures (Chrome's output for macOS system
+/// fonts) and keeps drawing the letters that font lacks, such as accented Greek and Vietnamese
+/// ones, in another font: the names say nothing there, so the positions do. Two fonts that both
+/// name themselves differently stay apart. The line then reports its first run's font.
+pub(super) fn continues_font(line: &TextLine, s: &Shown, gap: f64, size: f64) -> bool {
+    let touching = gap <= size * FONT_CHANGE_REACH;
+    same_font(line, &s.font, &s.base_font, s.face.as_deref())
+        || (s.edited.is_some() && line.edited == s.edited)
+        || (touching && (line.type3 || s.type3))
 }
 
 /// A line that began with a substitute run takes the source font of a later run, so the next
